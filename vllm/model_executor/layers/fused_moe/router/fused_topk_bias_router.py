@@ -190,6 +190,7 @@ def fused_topk_bias(
             input_ids=input_tokens,
             bias_vl=bias_vl,
             image_sentinel_lo=image_sentinel_lo,
+            topk=topk,
         )
 
     if not rocm_aiter_ops.is_fused_moe_enabled():
