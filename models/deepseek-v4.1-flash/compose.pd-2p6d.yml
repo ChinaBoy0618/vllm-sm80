@@ -82,9 +82,6 @@ services:
     pid: host
     pids_limit: -1
     privileged: true
-    depends_on:
-      deepseek-v4.1-flash-pd-lmcache:
-        condition: service_healthy
     devices:
       - nvidia.com/gpu=${DSV41_DECODE_GPU_0:-0}
       - nvidia.com/gpu=${DSV41_DECODE_GPU_1:-1}
@@ -183,13 +180,10 @@ services:
     ipc: host
     pid: host
     privileged: true
-    depends_on:
-      deepseek-v4.1-flash-pd-lmcache:
-        condition: service_healthy
-    # Note: on initial cold start after host reboot, start pd-decode ~50s before
-    # pd-prefill so Decode pins all /mnt/engram-shm shards (188.83 GiB) via
-    # cudaHostRegister before Prefill reads safetensors. Do not add depends_on
-    # to pd-decode here so P and D remain independently restartable in Podman.
+    # Keep lmcache, decode, prefill, and router completely independent (no depends_on)
+    # so any service can be replaced/restarted alone under Podman without cascading
+    # recreates. On cold host boot, start pd-decode ~45s before pd-prefill so Decode
+    # pins /mnt/engram-shm first; lmcache is ready in ~15s (long before P/D register KV).
     devices:
       - nvidia.com/gpu=${DSV41_PREFILL_GPU_0:-6}
       - nvidia.com/gpu=${DSV41_PREFILL_GPU_1:-7}
@@ -277,11 +271,6 @@ services:
       - label=disable
       - apparmor=unconfined
     entrypoint: ["vllm-router"]
-    depends_on:
-      deepseek-v4.1-flash-pd-decode:
-        condition: service_healthy
-      deepseek-v4.1-flash-pd-prefill:
-        condition: service_healthy
     environment:
       OPENAI_API_KEY: ${VLLM_API_KEY:?set VLLM_API_KEY in .env.pd-2p6d}
       VLLM_API_KEY: ${VLLM_API_KEY:?set VLLM_API_KEY in .env.pd-2p6d}
