@@ -1800,12 +1800,20 @@ static void launch_woa_marlin(
   constexpr int SM2 = W * (TB * 8) * 68 * 4;
   constexpr int SMEM = SM1 > SM2 ? SM1 : SM2;
   auto kern = woa_marlin_ksplit_kernel<TB, W, ST, S>;
-  static bool init = [&] {
+  static int occ = [&] {
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    return true;
+    int n = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kern, W * 32, SMEM);
+    return n;
   }();
-  (void)init;
   dim3 grid(S, G * 16, (M + TB * 8 - 1) / (TB * 8));
+  if constexpr (S > 1) {
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    if (occ <= 0 || (int64_t)grid.x * grid.y * grid.z > (int64_t)occ * sms) {
+      launch_woa_marlin<TB, W, ST, 1>(x, sxm, sxg, M, G, w, s, out, part, st);
+      return;
+    }
+  }
   kern<<<grid, W * 32, SMEM, st>>>(x, sxm, sxg, M, G, w, s, out, part);
 }
 

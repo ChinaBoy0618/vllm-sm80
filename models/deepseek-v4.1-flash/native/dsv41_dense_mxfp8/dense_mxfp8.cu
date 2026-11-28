@@ -462,6 +462,7 @@ static void launch(const Params& p, int ctas, cudaStream_t stream) {
     int64_t c = (t + W - 1) / W;
     ctas = (int)std::max<int64_t>(1, std::min<int64_t>(c, (int64_t)occ * sms));
   }
+  if (ctas > occ * sms) ctas = occ * sms;
   TORCH_CHECK(p.K % (32 * GPU) == 0, "streamk: K must be a multiple of 32*GPU");
   const int64_t Uu = (int64_t)(p.N / 64) * (p.K / 32 / GPU);
   if ((int64_t)ctas * W > Uu) ctas = (int)(Uu / W);  // >= 1 unit per warp (strictly increasing ranges)
@@ -769,6 +770,7 @@ static void launch3(const Params& p, int ctas, cudaStream_t stream) {
   const int64_t U = (int64_t)(p.N / 64 / W) * (p.K / 32 / GPU);
   if (ctas == 0) ctas = occ * sms;
   else if (ctas < 0) ctas = (int)std::max<int64_t>(1, std::min<int64_t>((U + (-ctas) - 1) / (-ctas), (int64_t)occ * sms));
+  if (ctas > occ * sms) ctas = occ * sms;
   if (ctas > U) ctas = (int)U;
   TORCH_CHECK(ctas >= 1 && U * ctas < (1ll << 31), "streamk_tiled: U*T overflow");
   TORCH_CHECK(ctas <= occ * sms, "streamk_tiled: grid must be co-resident (owners spin on contributors)");
@@ -1568,12 +1570,18 @@ static void launch_ksplit_nobarrier(const Params& p, cudaStream_t stream) {
     TORCH_CHECK(p.part_n >= (int64_t)(p.N / 64) * (S - 1) * TOK * 64, "ksplit_nobarrier: part too small");
   }
   auto kern = ksplit_nobarrier_gemm<W, TP, ST, GPU, S, SPLIT, TB>;
-  static bool init = [&] {
+  static int occ = [&] {
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    return true;
+    int n = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kern, W * 32, SMEM);
+    return n;
   }();
-  (void)init;
   dim3 grid(S, (p.N / 64) / TP);
+  if constexpr (S > 1) {
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    TORCH_CHECK(occ > 0 && (int64_t)grid.x * grid.y <= (int64_t)occ * sms,
+                "ksplit_nobarrier: grid must be co-resident (owners spin on contributors)");
+  }
   kern<<<grid, W * 32, SMEM, stream>>>(p);
 }
 
@@ -1831,12 +1839,18 @@ static void launch_ksplit_nobarrier_swiglu(const Params& p, float limit, cudaStr
     TORCH_CHECK(p.part_n >= (int64_t)(p.N / 64) * (S - 1) * TOK * 64, "ksplit_nobarrier_swiglu: part");
   }
   auto kern = ksplit_nobarrier_swiglu_gemm<W, ST, GPU, S, TB>;
-  static bool init = [&] {
+  static int occ = [&] {
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    return true;
+    int n = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kern, W * 32, SMEM);
+    return n;
   }();
-  (void)init;
   dim3 grid(S, (p.N / 64) / 2);
+  if constexpr (S > 1) {
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    TORCH_CHECK(occ > 0 && (int64_t)grid.x * grid.y <= (int64_t)occ * sms,
+                "ksplit_nobarrier_swiglu: grid must be co-resident (owners spin on contributors)");
+  }
   kern<<<grid, W * 32, SMEM, stream>>>(p, limit);
 }
 
