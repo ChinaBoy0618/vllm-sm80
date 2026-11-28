@@ -139,8 +139,13 @@ try:
             (["vllm", "serve", str(dsv41_dir), "-tp", "4", "-dp", "2"], "tp4_fused", "1"),
             (["vllm", "serve", str(dsv41_dir), "-tp", "2"], "tp_auto", "1"),
             (
+                ["vllm", "serve", str(dsv41_dir), "-tp", "2", "-dp", "2", "--enable-expert-parallel"],
+                "tp2_dp3_ep6",
+                "1",
+            ),
+            (
                 ["vllm", "serve", str(dsv41_dir), "-tp", "2", "-dp", "3", "--enable-expert-parallel"],
-                "tp_auto",
+                "tp2_dp3_ep6",
                 "0",
             ),
             (["vllm", "serve", str(dsv41_dir), "-tp", "8"], "tp_auto", "0"),

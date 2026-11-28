@@ -2863,6 +2863,48 @@ void ksplit_nobarrier_dense(at::Tensor const& x, at::Tensor const& w, at::Tensor
     case 17: launch_ksplit_nobarrier<4, 1, 3, 1, 1, false, 2>(p, st); return;  // shared_w2 / wo_b 4W ST=3 S=1
     case 18: launch_ksplit_nobarrier<4, 1, 4, 1, 2, false, 2>(p, st); return;  // shared_w13 / qkv_a S=2
     case 19: launch_ksplit_nobarrier<4, 2, 4, 1, 1, false, 2>(p, st); return;  // wq_b+idx GPU=1 ST=4 (96 CTAs)
+    // TB=3 (M <= 24) no-barrier K-split
+    case 30: launch_ksplit_nobarrier<4, 1, 3, 1, 4, false, 3>(p, st); return;
+    case 31: launch_ksplit_nobarrier<4, 1, 3, 1, 1, false, 3>(p, st); return;
+    case 32: launch_ksplit_nobarrier<4, 2, 3, 2, 1, false, 3>(p, st); return;
+    case 33: launch_ksplit_nobarrier<4, 1, 3, 1, 2, false, 3>(p, st); return;
+    case 34: launch_ksplit_nobarrier<8, 1, 2, 1, 1, false, 3>(p, st); return;
+    case 35: launch_ksplit_nobarrier<4, 1, 4, 1, 4, false, 3>(p, st); return;
+    case 36: launch_ksplit_nobarrier<4, 1, 4, 1, 1, false, 3>(p, st); return;
+    case 37: launch_ksplit_nobarrier<4, 1, 3, 1, 5, false, 3>(p, st); return;
+    case 38: launch_ksplit_nobarrier<4, 2, 3, 1, 1, false, 3>(p, st); return;
+    case 39: launch_ksplit_nobarrier<8, 1, 3, 1, 1, false, 3>(p, st); return;
+    // TB=4 (M <= 32) no-barrier K-split
+    case 40: launch_ksplit_nobarrier<4, 1, 3, 1, 4, false, 4>(p, st); return;
+    case 41: launch_ksplit_nobarrier<4, 1, 3, 1, 1, false, 4>(p, st); return;
+    case 42: launch_ksplit_nobarrier<4, 2, 3, 2, 1, false, 4>(p, st); return;
+    case 43: launch_ksplit_nobarrier<4, 1, 3, 1, 2, false, 4>(p, st); return;
+    case 44: launch_ksplit_nobarrier<8, 1, 2, 1, 1, false, 4>(p, st); return;
+    case 45: launch_ksplit_nobarrier<4, 1, 4, 1, 4, false, 4>(p, st); return;
+    case 46: launch_ksplit_nobarrier<4, 1, 4, 1, 1, false, 4>(p, st); return;
+    case 47: launch_ksplit_nobarrier<4, 1, 3, 1, 5, false, 4>(p, st); return;
+    case 48: launch_ksplit_nobarrier<4, 2, 3, 1, 1, false, 4>(p, st); return;
+    case 49: launch_ksplit_nobarrier<8, 1, 3, 1, 1, false, 4>(p, st); return;
+    // TB=6 (M <= 48) no-barrier K-split
+    case 60: launch_ksplit_nobarrier<4, 1, 3, 1, 4, false, 6>(p, st); return;
+    case 61: launch_ksplit_nobarrier<4, 1, 3, 1, 1, false, 6>(p, st); return;
+    case 62: launch_ksplit_nobarrier<4, 2, 3, 1, 1, false, 6>(p, st); return;
+    case 63: launch_ksplit_nobarrier<4, 1, 3, 1, 2, false, 6>(p, st); return;
+    case 64: launch_ksplit_nobarrier<8, 1, 2, 1, 1, false, 6>(p, st); return;
+    case 65: launch_ksplit_nobarrier<4, 1, 2, 1, 4, false, 6>(p, st); return;
+    case 66: launch_ksplit_nobarrier<4, 1, 2, 1, 1, false, 6>(p, st); return;
+    case 67: launch_ksplit_nobarrier<4, 1, 3, 1, 5, false, 6>(p, st); return;
+    case 68: launch_ksplit_nobarrier<4, 1, 2, 1, 2, false, 6>(p, st); return;
+    // TB=8 (M <= 64) no-barrier K-split
+    case 80: launch_ksplit_nobarrier<4, 1, 3, 1, 4, false, 8>(p, st); return;
+    case 81: launch_ksplit_nobarrier<4, 1, 3, 1, 1, false, 8>(p, st); return;
+    case 82: launch_ksplit_nobarrier<4, 2, 3, 1, 1, false, 8>(p, st); return;
+    case 83: launch_ksplit_nobarrier<4, 1, 3, 1, 2, false, 8>(p, st); return;
+    case 84: launch_ksplit_nobarrier<8, 1, 2, 1, 1, false, 8>(p, st); return;
+    case 85: launch_ksplit_nobarrier<4, 1, 2, 1, 4, false, 8>(p, st); return;
+    case 86: launch_ksplit_nobarrier<4, 1, 2, 1, 1, false, 8>(p, st); return;
+    case 87: launch_ksplit_nobarrier<4, 1, 3, 1, 5, false, 8>(p, st); return;
+    case 88: launch_ksplit_nobarrier<4, 1, 2, 1, 2, false, 8>(p, st); return;
   }
   TORCH_CHECK(false, "bad ksplit_nobarrier cfg");
 }
@@ -2895,6 +2937,12 @@ void ksplit_nobarrier_split_dense(at::Tensor const& x, at::Tensor const& w, at::
     case 2: launch_ksplit_nobarrier<4, 2, 3, 2, 1, true>(p, st); return;
     case 12: launch_ksplit_nobarrier<4, 2, 3, 2, 1, true, 2>(p, st); return;
     case 19: launch_ksplit_nobarrier<4, 2, 4, 1, 1, true, 2>(p, st); return;
+    case 32: launch_ksplit_nobarrier<4, 2, 3, 2, 1, true, 3>(p, st); return;
+    case 38: launch_ksplit_nobarrier<4, 2, 3, 1, 1, true, 3>(p, st); return;
+    case 42: launch_ksplit_nobarrier<4, 2, 3, 2, 1, true, 4>(p, st); return;
+    case 48: launch_ksplit_nobarrier<4, 2, 3, 1, 1, true, 4>(p, st); return;
+    case 62: launch_ksplit_nobarrier<4, 2, 3, 1, 1, true, 6>(p, st); return;
+    case 82: launch_ksplit_nobarrier<4, 2, 3, 1, 1, true, 8>(p, st); return;
   }
   TORCH_CHECK(false, "bad ksplit_nobarrier_split cfg");
 }
@@ -2980,12 +3028,39 @@ void ksplit_nobarrier_swiglu_dense(at::Tensor const& x, at::Tensor const& w, at:
     case 1: launch_ksplit_nobarrier_swiglu<4, 4, 1, 2>(p, lim, st); return;  // 18 CTAs
     case 2: launch_ksplit_nobarrier_swiglu<4, 3, 1, 8>(p, lim, st); return;  // 72 CTAs
     case 3: launch_ksplit_nobarrier_swiglu<8, 3, 1, 4>(p, lim, st); return;  // 36 CTAs x 8 warps
+    case 4: launch_ksplit_nobarrier_swiglu<8, 3, 1, 1>(p, lim, st); return;  // 36 CTAs x 8W, S=1 lock-free!
+    case 5: launch_ksplit_nobarrier_swiglu<4, 4, 1, 1>(p, lim, st); return;  // 36 CTAs x 4W, S=1 lock-free!
     // TB=2 (M <= 16)
     case 10: launch_ksplit_nobarrier_swiglu<4, 4, 1, 4, 2>(p, lim, st); return;  // 36 CTAs
     case 11: launch_ksplit_nobarrier_swiglu<4, 4, 1, 2, 2>(p, lim, st); return;  // 18 CTAs
     case 12: launch_ksplit_nobarrier_swiglu<4, 3, 1, 8, 2>(p, lim, st); return;  // 72 CTAs
     case 13: launch_ksplit_nobarrier_swiglu<8, 3, 1, 4, 2>(p, lim, st); return;  // 36 CTAs x 8W
     case 14: launch_ksplit_nobarrier_swiglu<4, 3, 1, 4, 2>(p, lim, st); return;  // 36 CTAs ST=3
+    case 15: launch_ksplit_nobarrier_swiglu<8, 3, 1, 1, 2>(p, lim, st); return;  // 36 CTAs x 8W, S=1 lock-free!
+    case 16: launch_ksplit_nobarrier_swiglu<4, 4, 1, 1, 2>(p, lim, st); return;  // 36 CTAs x 4W, S=1 lock-free!
+    case 17: launch_ksplit_nobarrier_swiglu<4, 3, 1, 2, 2>(p, lim, st); return;  // 72 CTAs x 4W, S=2
+    // TB=3 (M <= 24)
+    case 30: launch_ksplit_nobarrier_swiglu<8, 3, 1, 1, 3>(p, lim, st); return;
+    case 31: launch_ksplit_nobarrier_swiglu<4, 3, 1, 1, 3>(p, lim, st); return;
+    case 32: launch_ksplit_nobarrier_swiglu<4, 3, 1, 2, 3>(p, lim, st); return;
+    case 33: launch_ksplit_nobarrier_swiglu<4, 3, 1, 4, 3>(p, lim, st); return;
+    case 34: launch_ksplit_nobarrier_swiglu<8, 2, 1, 1, 3>(p, lim, st); return;
+    // TB=4 (M <= 32)
+    case 40: launch_ksplit_nobarrier_swiglu<8, 2, 1, 1, 4>(p, lim, st); return;
+    case 41: launch_ksplit_nobarrier_swiglu<4, 3, 1, 1, 4>(p, lim, st); return;
+    case 42: launch_ksplit_nobarrier_swiglu<4, 3, 1, 2, 4>(p, lim, st); return;
+    case 43: launch_ksplit_nobarrier_swiglu<4, 3, 1, 4, 4>(p, lim, st); return;
+    case 44: launch_ksplit_nobarrier_swiglu<8, 3, 1, 1, 4>(p, lim, st); return;
+    // TB=6 (M <= 48)
+    case 60: launch_ksplit_nobarrier_swiglu<8, 2, 1, 1, 6>(p, lim, st); return;
+    case 61: launch_ksplit_nobarrier_swiglu<4, 3, 1, 1, 6>(p, lim, st); return;
+    case 62: launch_ksplit_nobarrier_swiglu<4, 3, 1, 2, 6>(p, lim, st); return;
+    case 63: launch_ksplit_nobarrier_swiglu<4, 2, 1, 4, 6>(p, lim, st); return;
+    // TB=8 (M <= 64)
+    case 80: launch_ksplit_nobarrier_swiglu<8, 2, 1, 1, 8>(p, lim, st); return;
+    case 81: launch_ksplit_nobarrier_swiglu<4, 3, 1, 1, 8>(p, lim, st); return;
+    case 82: launch_ksplit_nobarrier_swiglu<4, 3, 1, 2, 8>(p, lim, st); return;
+    case 83: launch_ksplit_nobarrier_swiglu<4, 2, 1, 4, 8>(p, lim, st); return;
   }
   TORCH_CHECK(false, "bad ksplit_nobarrier_swiglu cfg");
 }

@@ -17,6 +17,13 @@ deployments for `deepseek-ai/DeepSeek-V4.1-Flash-1017` built directly on officia
   (`VLLM_ROUTER_MIN_PREFILL_TOKENS=1024` bypass + `VLLM_ROUTER_PREFILL_SJF=1`).
 - **Optional — 6x CMP 170HX PP6 (`compose.pp6.yml` / `.env.pp6.example`)**: `TP=1 x PP=6`
   (`7,7,7,7,7,5`, LMCache KV tier, CPU Engram offload).
+- **Optional — 6x 80G SM80 High-Concurrency `TP=2 x DP=3 x EP=6` (`compose.dp3-ep6.yml` / `.env.dp3-ep6.example`)**:
+  Backbone `TP=2 x DP=3 x EP=6` (`NI=2304, SP=True, round_robin`, `64` experts/GPU) + local PIX
+  `TP=2 EP=1` DSpark (`NI=1152`), `192` concurrent requests (`64/DP`), shared `/mnt/engram-shm`
+  UVA table, HBM-resident Vision Tower + `embed_tokens`, `VLLM_DSV41_OPT_PROFILE=tp2_dp3_ep6`,
+  and `--renderer-num-workers=4`. *(Kept as a separate optional compose rather than the default;
+  measured at strict `180 W` stock clocks: `prose c=1` `91.4 st/s`, `prose c=16` `1,562 tok/s`,
+  `prose c=48` `2,906 tok/s`, `prose c=192` `5,328 / 5,025 tok/s`, `prefill 64K c=3` `22,217 tok/s`.)*
 
 ## Repository Branch Layout & Source
 

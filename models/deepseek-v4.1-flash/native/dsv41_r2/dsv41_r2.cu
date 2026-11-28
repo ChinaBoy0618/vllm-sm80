@@ -8,6 +8,7 @@
 #include <torch/library.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -1817,7 +1818,7 @@ void woa_marlin_ksplit(
     at::Tensor& part,
     at::Tensor& out) {
   const int M = (int)x.size(0), G = (int)x.size(1), K = (int)x.size(2);
-  TORCH_CHECK(M >= 1 && M <= 192 && K == 4096 && G >= 1, "woa_marlin_ksplit shape");
+  TORCH_CHECK(M >= 1 && M <= 384 && K == 4096 && G >= 1, "woa_marlin_ksplit shape");
   TORCH_CHECK(x.scalar_type() == at::kBFloat16 && x.stride(2) == 1 &&
                   x.stride(0) % 8 == 0 && x.stride(1) % 8 == 0 &&
                   reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0,
@@ -1839,20 +1840,104 @@ void woa_marlin_ksplit(
   if (M <= 8) {
     if (G <= 2 && part.numel() >= (int64_t)G * 16 * 2 * 8 * 64) {
       woa_marlin::launch_woa_marlin<1, 8, 3, 3>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    } else if (G == 4 && part.numel() >= (int64_t)G * 16 * 2 * 8 * 64) {
+      woa_marlin::launch_woa_marlin<1, 4, 4, 3>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
     } else {
       woa_marlin::launch_woa_marlin<1, 4, 4, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
     }
-  } else if (M <= 16 && G <= 2 && part.numel() >= (int64_t)G * 16 * 2 * 16 * 64) {
-    woa_marlin::launch_woa_marlin<2, 4, 3, 3>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
-  } else if (M <= 32 && G <= 2 && part.numel() >= (int64_t)G * 16 * 2 * 32 * 64) {
-    woa_marlin::launch_woa_marlin<4, 4, 3, 3>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+  } else if (M <= 16) {
+    if (G <= 2 && part.numel() >= (int64_t)G * 16 * 2 * 16 * 64) {
+      woa_marlin::launch_woa_marlin<2, 4, 3, 3>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    } else if (G == 4 && part.numel() >= (int64_t)G * 16 * 2 * 16 * 64) {
+      woa_marlin::launch_woa_marlin<2, 4, 3, 3>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    } else {
+      woa_marlin::launch_woa_marlin<2, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    }
+  } else if (M <= 24) {
+    if (G <= 2 && part.numel() >= (int64_t)G * 16 * 2 * 32 * 64) {
+      woa_marlin::launch_woa_marlin<4, 4, 3, 3>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    } else if (G == 4) {
+      woa_marlin::launch_woa_marlin<3, 8, 2, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    } else {
+      woa_marlin::launch_woa_marlin<3, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    }
+  } else if (M <= 32) {
+    if (G <= 2 && part.numel() >= (int64_t)G * 16 * 2 * 32 * 64) {
+      woa_marlin::launch_woa_marlin<4, 4, 3, 3>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    } else if (G == 4) {
+      woa_marlin::launch_woa_marlin<4, 8, 2, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    } else {
+      woa_marlin::launch_woa_marlin<4, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    }
   } else if (M <= 48) {
-    woa_marlin::launch_woa_marlin<2, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    if (G == 4) {
+      woa_marlin::launch_woa_marlin<6, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    } else {
+      woa_marlin::launch_woa_marlin<2, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    }
   } else if (M <= 64) {
-    woa_marlin::launch_woa_marlin<4, 8, 2, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
-  } else {
+    if (G == 4) {
+      woa_marlin::launch_woa_marlin<8, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    } else {
+      woa_marlin::launch_woa_marlin<4, 8, 2, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    }
+  } else if (M <= 96) {
     woa_marlin::launch_woa_marlin<4, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+  } else {
+    if (G == 4) {
+      woa_marlin::launch_woa_marlin<6, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    } else {
+      woa_marlin::launch_woa_marlin<4, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st);
+    }
   }
+}
+
+void woa_marlin_ksplit_cfg(
+    const at::Tensor& x,
+    const at::Tensor& w_marlin,
+    const at::Tensor& s_marlin,
+    at::Tensor& part,
+    at::Tensor& out,
+    int64_t cfg) {
+  const int M = (int)x.size(0), G = (int)x.size(1), K = (int)x.size(2);
+  TORCH_CHECK(M >= 1 && M <= 384 && K == 4096 && G >= 1, "woa_marlin_ksplit_cfg shape");
+  const at::cuda::OptionalCUDAGuard guard(x.device());
+  auto st = at::cuda::getCurrentCUDAStream();
+  const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+  const auto* wp = reinterpret_cast<const uint4*>(w_marlin.data_ptr());
+  const auto* sp = reinterpret_cast<const uint8_t*>(s_marlin.data_ptr());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  float* pp = part.data_ptr<float>();
+  switch ((int)cfg) {
+    case 10: woa_marlin::launch_woa_marlin<1, 4, 4, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 11: woa_marlin::launch_woa_marlin<1, 4, 4, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 12: woa_marlin::launch_woa_marlin<1, 8, 3, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 13: woa_marlin::launch_woa_marlin<1, 4, 4, 3>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 14: woa_marlin::launch_woa_marlin<1, 4, 3, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 20: woa_marlin::launch_woa_marlin<2, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 21: woa_marlin::launch_woa_marlin<2, 4, 3, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 22: woa_marlin::launch_woa_marlin<2, 4, 4, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 23: woa_marlin::launch_woa_marlin<2, 8, 3, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 24: woa_marlin::launch_woa_marlin<2, 4, 3, 3>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 30: woa_marlin::launch_woa_marlin<3, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 31: woa_marlin::launch_woa_marlin<3, 4, 3, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 32: woa_marlin::launch_woa_marlin<3, 4, 4, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 33: woa_marlin::launch_woa_marlin<3, 8, 2, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 34: woa_marlin::launch_woa_marlin<3, 4, 2, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 40: woa_marlin::launch_woa_marlin<4, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 41: woa_marlin::launch_woa_marlin<4, 4, 3, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 42: woa_marlin::launch_woa_marlin<4, 4, 2, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 43: woa_marlin::launch_woa_marlin<4, 8, 2, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 60: woa_marlin::launch_woa_marlin<6, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 61: woa_marlin::launch_woa_marlin<6, 4, 3, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 62: woa_marlin::launch_woa_marlin<6, 4, 2, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 63: woa_marlin::launch_woa_marlin<6, 4, 2, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 80: woa_marlin::launch_woa_marlin<8, 4, 3, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 81: woa_marlin::launch_woa_marlin<8, 4, 3, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 82: woa_marlin::launch_woa_marlin<8, 4, 2, 2>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+    case 83: woa_marlin::launch_woa_marlin<8, 4, 2, 1>(xp, x.stride(0), x.stride(1), M, G, wp, sp, op, pp, st); return;
+  }
+  TORCH_CHECK(false, "bad woa_marlin_ksplit_cfg");
 }
 
 // ============================================================================
@@ -3666,7 +3751,7 @@ __global__ void __launch_bounds__(256, 4) fgta_tc_v2_kernel(
 // Parallel-Epilogue fgta_tc_v2_m16 (M=9..16, E=384, TOPK=6, SK=5, W=8 -> 120 CTAs):
 // Reuses each 16x32 weight tile across two 8-row halves of X (zero extra weight loads vs M<=8),
 // eliminating 4-kernel cuBLAS + splitKreduce + dsv4_topk_v2 + det_align_v2 fallback at M=9..16.
-template <int E, int TOPK, int SPLIT_K, typename IdxT, int ST = 2>
+template <int E, int TOPK, int SPLIT_K, typename IdxT, int ST = 2, bool STOP_AFTER_WC = false>
 __global__ void __launch_bounds__(256, 4) fgta_tc_v2_m16_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -3841,6 +3926,7 @@ __global__ void __launch_bounds__(256, 4) fgta_tc_v2_m16_kernel(
         : "+f"(ci));
     __stcg(wc_buf + (int64_t)tr * E + e_abs, make_float2(wi, ci));
   }
+  if constexpr (STOP_AFTER_WC) return;
   __syncthreads();
 
   if (tid == 0) s_flag = r_signal_last_reset(cnts, (E / 16) - 1);
@@ -3921,6 +4007,613 @@ __global__ void __launch_bounds__(256, 4) fgta_tc_v2_m16_kernel(
   if (do_align) {
     __syncthreads();
     epilogue_align_bs8<256, AlignBs8SmemM16>(tid, M * TOPK, E, local_e, align, emap, sorted, cap, eids, nb, ntpp);
+  }
+}
+
+// Wave 38: Parallel-Epilogue fgta_tc_v2_m32 (M=17..32, E=384, TOPK=6, SK=5, W=8 -> 120 CTAs):
+// Reuses each 16x32 weight tile across four 8-row quarters of X (ZERO extra weight loads vs M<=8),
+// replacing unfused cuBLAS BF16 GEMM (0.86ms) + dsv4_topk_v2 (0.24ms) at prose c=192 (M=32/TP)!
+template <int E, int TOPK, int SPLIT_K, typename IdxT, int ST = 2, bool STOP_AFTER_WC = false>
+__global__ void __launch_bounds__(256, 3) fgta_tc_v2_m32_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ logits_part,  // [SPLIT_K * M * E + 2 * M * E]
+    int M,
+    int K,
+    int64_t stride_xm,
+    int64_t stride_wn,
+    const float* __restrict__ corr_bias,
+    float* __restrict__ topk_weights,
+    IdxT* __restrict__ topk_ids,
+    float routed_scaling_factor,
+    int* __restrict__ cnts,           // [1 + E/16]
+    const void* __restrict__ input_ids_ptr,
+    bool ids_is_i32,
+    const float* __restrict__ bias_vl,
+    int64_t image_sentinel_lo,
+    const bool* __restrict__ is_padding_ptr) {
+  extern __shared__ __align__(128) uint4 smem[];
+  constexpr int WS_STR = 64;
+  constexpr int XS_STR = 128;  // four 8-row quarters (32 uint4 each)
+  constexpr int ST_U4 = WS_STR + XS_STR;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int c4 = lane & 3;
+  const int et = blockIdx.x / SPLIT_K;
+  const int ks = blockIdx.x % SPLIT_K;
+  const int k_slice = K / SPLIT_K;
+  const int k_warp = k_slice >> 3;
+  const int k_base = ks * k_slice + warp * k_warp;
+  const int e_base = et * 16;
+
+  uint4* const wring = smem + warp * ST * ST_U4;
+  const uint32_t ring = (uint32_t)__cvta_generic_to_shared(wring);
+
+  const uint32_t dw0 = (g * 4 + (c4 ^ (g & 3))) * 16;
+  const uint32_t dw1 = ((g + 8) * 4 + (c4 ^ ((g + 8) & 3))) * 16;
+  const __nv_bfloat16* wp0 = w + (int64_t)(e_base + g) * stride_wn + k_base + c4 * 8;
+  const __nv_bfloat16* wp1 = w + (int64_t)(e_base + g + 8) * stride_wn + k_base + c4 * 8;
+
+  const uint32_t dx0 = (WS_STR + 0 + g * 4 + (c4 ^ (g & 3))) * 16;
+  const uint32_t dx1 = (WS_STR + 32 + g * 4 + (c4 ^ (g & 3))) * 16;
+  const uint32_t dx2 = (WS_STR + 64 + g * 4 + (c4 ^ (g & 3))) * 16;
+  const uint32_t dx3 = (WS_STR + 96 + g * 4 + (c4 ^ (g & 3))) * 16;
+  const int xb0 = (g < M) ? 16 : 0;
+  const int xb1 = (g + 8 < M) ? 16 : 0;
+  const int xb2 = (g + 16 < M) ? 16 : 0;
+  const int xb3 = (g + 24 < M) ? 16 : 0;
+  const __nv_bfloat16* xp0 = x + (int64_t)(g < M ? g : 0) * stride_xm + k_base + c4 * 8;
+  const __nv_bfloat16* xp1 = x + (int64_t)(g + 8 < M ? (g + 8) : 0) * stride_xm + k_base + c4 * 8;
+  const __nv_bfloat16* xp2 = x + (int64_t)(g + 16 < M ? (g + 16) : 0) * stride_xm + k_base + c4 * 8;
+  const __nv_bfloat16* xp3 = x + (int64_t)(g + 24 < M ? (g + 24) : 0) * stride_xm + k_base + c4 * 8;
+
+  const int a_row = lane & 15;
+  const int a_c_sub0 = (lane >> 4) & 1;
+  const int a_c_sub1 = a_c_sub0 + 2;
+  const uint32_t rw_sub0 = (a_row * 4 + (a_c_sub0 ^ (a_row & 3))) * 16;
+  const uint32_t rw_sub1 = (a_row * 4 + (a_c_sub1 ^ (a_row & 3))) * 16;
+  const int b_row = lane & 7;
+  const int b_c_sub0 = (lane >> 3) & 1;
+  const int b_c_sub1 = b_c_sub0 + 2;
+  const uint32_t rx0_sub0 = (WS_STR + 0 + b_row * 4 + (b_c_sub0 ^ (b_row & 3))) * 16;
+  const uint32_t rx0_sub1 = (WS_STR + 0 + b_row * 4 + (b_c_sub1 ^ (b_row & 3))) * 16;
+  const uint32_t rx1_sub0 = (WS_STR + 32 + b_row * 4 + (b_c_sub0 ^ (b_row & 3))) * 16;
+  const uint32_t rx1_sub1 = (WS_STR + 32 + b_row * 4 + (b_c_sub1 ^ (b_row & 3))) * 16;
+  const uint32_t rx2_sub0 = (WS_STR + 64 + b_row * 4 + (b_c_sub0 ^ (b_row & 3))) * 16;
+  const uint32_t rx2_sub1 = (WS_STR + 64 + b_row * 4 + (b_c_sub1 ^ (b_row & 3))) * 16;
+  const uint32_t rx3_sub0 = (WS_STR + 96 + b_row * 4 + (b_c_sub0 ^ (b_row & 3))) * 16;
+  const uint32_t rx3_sub1 = (WS_STR + 96 + b_row * 4 + (b_c_sub1 ^ (b_row & 3))) * 16;
+
+  const int n_iters = k_warp >> 5;
+  auto issue = [&](int slot, int it) {
+    if (it < n_iters) {
+      const uint32_t st = ring + slot * ST_U4 * 16;
+      const int ko = it * 32;
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(st + dw0), "l"(wp0 + ko) : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(st + dw1), "l"(wp1 + ko) : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(st + dx0), "l"(xp0 + ko), "r"(xb0) : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(st + dx1), "l"(xp1 + ko), "r"(xb1) : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(st + dx2), "l"(xp2 + ko), "r"(xb2) : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(st + dx3), "l"(xp3 + ko), "r"(xb3) : "memory");
+    }
+    cp_async_commit();
+  };
+#pragma unroll
+  for (int s = 0; s < ST - 1; ++s) issue(s, s);
+
+  float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc2[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc3[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int it = 0; it < n_iters; ++it) {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2) : "memory");
+    __syncwarp();
+    const int cur = it % ST;
+    issue((cur + ST - 1) % ST, it + ST - 1);
+    const uint32_t st = ring + cur * ST_U4 * 16;
+    uint32_t a0, a1, a2, a3, b0, b1;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(st + rw_sub0) : "memory");
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(st + rx0_sub0) : "memory");
+    mma_bf16(acc0, a0, a1, a2, a3, b0, b1);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(st + rx1_sub0) : "memory");
+    mma_bf16(acc1, a0, a1, a2, a3, b0, b1);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(st + rx2_sub0) : "memory");
+    mma_bf16(acc2, a0, a1, a2, a3, b0, b1);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(st + rx3_sub0) : "memory");
+    mma_bf16(acc3, a0, a1, a2, a3, b0, b1);
+
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(st + rw_sub1) : "memory");
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(st + rx0_sub1) : "memory");
+    mma_bf16(acc0, a0, a1, a2, a3, b0, b1);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(st + rx1_sub1) : "memory");
+    mma_bf16(acc1, a0, a1, a2, a3, b0, b1);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(st + rx2_sub1) : "memory");
+    mma_bf16(acc2, a0, a1, a2, a3, b0, b1);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(st + rx3_sub1) : "memory");
+    mma_bf16(acc3, a0, a1, a2, a3, b0, b1);
+  }
+  cp_async_wait0();
+  __syncthreads();
+
+  // Reduce 8 warps across 32 rows x 16 experts = 16384 B inside smem (49152 B available)
+  float* red = reinterpret_cast<float*>(smem);
+  red[(warp * 32 + 0 + 2 * c4) * 16 + g] = acc0[0];
+  red[(warp * 32 + 0 + 2 * c4 + 1) * 16 + g] = acc0[1];
+  red[(warp * 32 + 0 + 2 * c4) * 16 + g + 8] = acc0[2];
+  red[(warp * 32 + 0 + 2 * c4 + 1) * 16 + g + 8] = acc0[3];
+  red[(warp * 32 + 8 + 2 * c4) * 16 + g] = acc1[0];
+  red[(warp * 32 + 8 + 2 * c4 + 1) * 16 + g] = acc1[1];
+  red[(warp * 32 + 8 + 2 * c4) * 16 + g + 8] = acc1[2];
+  red[(warp * 32 + 8 + 2 * c4 + 1) * 16 + g + 8] = acc1[3];
+  red[(warp * 32 + 16 + 2 * c4) * 16 + g] = acc2[0];
+  red[(warp * 32 + 16 + 2 * c4 + 1) * 16 + g] = acc2[1];
+  red[(warp * 32 + 16 + 2 * c4) * 16 + g + 8] = acc2[2];
+  red[(warp * 32 + 16 + 2 * c4 + 1) * 16 + g + 8] = acc2[3];
+  red[(warp * 32 + 24 + 2 * c4) * 16 + g] = acc3[0];
+  red[(warp * 32 + 24 + 2 * c4 + 1) * 16 + g] = acc3[1];
+  red[(warp * 32 + 24 + 2 * c4) * 16 + g + 8] = acc3[2];
+  red[(warp * 32 + 24 + 2 * c4 + 1) * 16 + g + 8] = acc3[3];
+  __syncthreads();
+
+  if (tid < 128) {
+    const int tr = tid >> 2;
+    const int er4 = (tid & 3) * 4;
+    if (tr < M) {
+      float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+      for (int w_i = 0; w_i < 8; ++w_i) {
+        const float4 v = *reinterpret_cast<const float4*>(red + (w_i * 32 + tr) * 16 + er4);
+        s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+      }
+      __stcg(reinterpret_cast<float4*>(logits_part + ((int64_t)ks * M + tr) * E + e_base + er4), s);
+    }
+  }
+  __syncthreads();
+
+  __shared__ int s_flag;
+  if (tid == 0) s_flag = r_signal_last_reset(cnts + 1 + et, SPLIT_K - 1);
+  __syncthreads();
+  if (!s_flag) return;
+
+  float2* wc_buf = reinterpret_cast<float2*>(logits_part + (int64_t)SPLIT_K * M * E);
+  for (int idx = tid; idx < M * 16; idx += 256) {
+    const int tr = idx >> 4;
+    const int e_abs = e_base + (idx & 15);
+    bool use_vl = false;
+    if (bias_vl != nullptr && input_ids_ptr != nullptr && image_sentinel_lo > 0) {
+      const int64_t tok = ids_is_i32
+          ? static_cast<int64_t>(static_cast<const int32_t*>(input_ids_ptr)[tr])
+          : static_cast<const int64_t*>(input_ids_ptr)[tr];
+      use_vl = (tok >= image_sentinel_lo) && (tok < image_sentinel_lo + 5);
+    }
+    float lf = __ldcg(logits_part + (int64_t)tr * E + e_abs);
+#pragma unroll
+    for (int sk = 1; sk < SPLIT_K; ++sk) {
+      lf += __ldcg(logits_part + ((int64_t)sk * M + tr) * E + e_abs);
+    }
+    const float wi = r_triton_softplus_sqrt(lf);
+    float ci = wi + (use_vl ? bias_vl[e_abs] : corr_bias[e_abs]);
+    asm("{\n\t"
+        ".reg .pred %%p;\n\t"
+        "setp.num.f32 %%p, %0, %0;\n\t"
+        "selp.f32 %0, %0, 0fF149F2CA, %%p;\n\t"
+        "}"
+        : "+f"(ci));
+    __stcg(wc_buf + (int64_t)tr * E + e_abs, make_float2(wi, ci));
+  }
+  if constexpr (STOP_AFTER_WC) return;
+  __syncthreads();
+
+  if (tid == 0) s_flag = r_signal_last_reset(cnts, (E / 16) - 1);
+  __syncthreads();
+  if (!s_flag) return;
+
+  constexpr int NE = E / 32;  // 12 for E=384
+  for (int row = warp; row < M; row += 8) {
+    if (is_padding_ptr != nullptr && is_padding_ptr[row]) {
+      if (lane < TOPK) {
+        topk_weights[(int64_t)row * TOPK + lane] = 0.0f;
+        topk_ids[(int64_t)row * TOPK + lane] = static_cast<IdxT>(-1);
+      }
+    } else {
+      const float2* row_wc = wc_buf + (int64_t)row * E;
+      float wv_arr[NE], cur[NE];
+#pragma unroll
+      for (int k = 0; k < NE; ++k) {
+        const float2 v = __ldcg(row_wc + k * 32 + lane);
+        wv_arr[k] = v.x;
+        cur[k] = v.y;
+      }
+      float sel_w[TOPK];
+      uint32_t sel_id[TOPK];
+#pragma unroll
+      for (int slot = 0; slot < TOPK; ++slot) {
+        float bv = cur[0];
+        uint32_t bi = static_cast<uint32_t>(lane);
+        int bj = 0;
+#pragma unroll
+        for (int k = 1; k < NE; ++k) {
+          if (cur[k] > bv) {
+            bv = cur[k];
+            bi = static_cast<uint32_t>(k * 32 + lane);
+            bj = k;
+          }
+        }
+        float wv = bv;
+        uint32_t wi = bi;
+#pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, wv, mask);
+          const uint32_t oi = __shfl_xor_sync(0xffffffffu, wi, mask);
+          if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        float my_w = 0.0f;
+        if (bi == wi) {
+#pragma unroll
+          for (int k = 0; k < NE; ++k) {
+            if (k == bj) {
+              my_w = wv_arr[k] + 0.0f;
+              cur[k] = __uint_as_float(0xFF800000u);
+            }
+          }
+        }
+        sel_w[slot] = __shfl_sync(0xffffffffu, my_w, static_cast<int>(wi & 31u));
+        sel_id[slot] = wi;
+      }
+      const float wsum = ((sel_w[0] + sel_w[4]) + sel_w[2]) + ((sel_w[1] + sel_w[5]) + sel_w[3]);
+      const float denom = (wsum > 0.0f) ? wsum : 1.0f;
+      float scale;
+      asm("div.full.f32 %0, %1, %2;" : "=f"(scale) : "f"(routed_scaling_factor), "f"(denom));
+      if (lane < TOPK) {
+        float sw = 0.0f;
+        uint32_t sid = 0;
+#pragma unroll
+        for (int s = 0; s < TOPK; ++s) {
+          if (lane == s) { sw = sel_w[s]; sid = sel_id[s]; }
+        }
+        topk_weights[(int64_t)row * TOPK + lane] = scale * sw;
+        topk_ids[(int64_t)row * TOPK + lane] = static_cast<IdxT>(sid);
+      }
+    }
+  }
+}
+
+// Wave 43: Parallel-Epilogue fgta_tc_v2_m64 (M=33..64, E=384, TOPK=6, SK=4/5, W=8):
+// Reuses each 16x32 weight tile across eight 8-row slices of X (ZERO extra weight loads vs M<=8),
+// replacing unfused cuBLAS BF16 GEMM (1.22ms) + splitKreduce (0.34ms) + dsv4_topk_v2 (0.35ms) = 1.91ms
+// at prose c=192 K=1 (M_sp=64)!
+template <int E, int TOPK, int SPLIT_K, typename IdxT, int ST = 2, bool STOP_AFTER_WC = false>
+__global__ void __launch_bounds__(256, 2) fgta_tc_v2_m64_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ logits_part,  // [SPLIT_K * M * E + 2 * M * E]
+    int M,
+    int K,
+    int64_t stride_xm,
+    int64_t stride_wn,
+    const float* __restrict__ corr_bias,
+    float* __restrict__ topk_weights,
+    IdxT* __restrict__ topk_ids,
+    float routed_scaling_factor,
+    int* __restrict__ cnts,           // [1 + E/16]
+    const void* __restrict__ input_ids_ptr,
+    bool ids_is_i32,
+    const float* __restrict__ bias_vl,
+    int64_t image_sentinel_lo,
+    const bool* __restrict__ is_padding_ptr) {
+  extern __shared__ __align__(128) uint4 smem[];
+  constexpr int WS_STR = 64;
+  constexpr int XS_STR = 256;  // eight 8-row slices (32 uint4 each)
+  constexpr int ST_U4 = WS_STR + XS_STR;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int c4 = lane & 3;
+  const int et = blockIdx.x / SPLIT_K;
+  const int ks = blockIdx.x % SPLIT_K;
+  const int k_slice = K / SPLIT_K;
+  const int k_warp = k_slice >> 3;
+  const int k_base = ks * k_slice + warp * k_warp;
+  const int e_base = et * 16;
+
+  uint4* const wring = smem + warp * ST * ST_U4;
+  const uint32_t ring = (uint32_t)__cvta_generic_to_shared(wring);
+
+  const uint32_t dw0 = (g * 4 + (c4 ^ (g & 3))) * 16;
+  const uint32_t dw1 = ((g + 8) * 4 + (c4 ^ ((g + 8) & 3))) * 16;
+  const __nv_bfloat16* wp0 = w + (int64_t)(e_base + g) * stride_wn + k_base + c4 * 8;
+  const __nv_bfloat16* wp1 = w + (int64_t)(e_base + g + 8) * stride_wn + k_base + c4 * 8;
+
+  const uint32_t dx_base = (WS_STR + g * 4 + (c4 ^ (g & 3))) * 16;
+  int xb[8];
+  const __nv_bfloat16* xp[8];
+#pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    const int row = g + q * 8;
+    xb[q] = (row < M) ? 16 : 0;
+    xp[q] = x + (int64_t)(row < M ? row : 0) * stride_xm + k_base + c4 * 8;
+  }
+
+  const int a_row = lane & 15;
+  const int a_c_sub0 = (lane >> 4) & 1;
+  const int a_c_sub1 = a_c_sub0 + 2;
+  const uint32_t rw_sub0 = (a_row * 4 + (a_c_sub0 ^ (a_row & 3))) * 16;
+  const uint32_t rw_sub1 = (a_row * 4 + (a_c_sub1 ^ (a_row & 3))) * 16;
+  const int b_row = lane & 7;
+  const int b_c_sub0 = (lane >> 3) & 1;
+  const int b_c_sub1 = b_c_sub0 + 2;
+  const uint32_t rx_base0 = (WS_STR + b_row * 4 + (b_c_sub0 ^ (b_row & 3))) * 16;
+  const uint32_t rx_base1 = (WS_STR + b_row * 4 + (b_c_sub1 ^ (b_row & 3))) * 16;
+
+  const int n_iters = k_warp >> 5;
+  auto issue = [&](int slot, int it) {
+    if (it < n_iters) {
+      const uint32_t st = ring + slot * ST_U4 * 16;
+      const int ko = it * 32;
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(st + dw0), "l"(wp0 + ko) : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(st + dw1), "l"(wp1 + ko) : "memory");
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                     ::"r"(st + dx_base + (uint32_t)(q * 32 * 16)), "l"(xp[q] + ko), "r"(xb[q]) : "memory");
+      }
+    }
+    cp_async_commit();
+  };
+#pragma unroll
+  for (int s = 0; s < ST - 1; ++s) issue(s, s);
+
+  float acc[8][4];
+#pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    acc[q][0] = 0.f; acc[q][1] = 0.f; acc[q][2] = 0.f; acc[q][3] = 0.f;
+  }
+  for (int it = 0; it < n_iters; ++it) {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2) : "memory");
+    __syncwarp();
+    const int cur = it % ST;
+    issue((cur + ST - 1) % ST, it + ST - 1);
+    const uint32_t st = ring + cur * ST_U4 * 16;
+    uint32_t a0, a1, a2, a3, b0, b1;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(st + rw_sub0) : "memory");
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+      asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                   : "=r"(b0), "=r"(b1) : "r"(st + rx_base0 + (uint32_t)(q * 32 * 16)) : "memory");
+      mma_bf16(acc[q], a0, a1, a2, a3, b0, b1);
+    }
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(st + rw_sub1) : "memory");
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+      asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                   : "=r"(b0), "=r"(b1) : "r"(st + rx_base1 + (uint32_t)(q * 32 * 16)) : "memory");
+      mma_bf16(acc[q], a0, a1, a2, a3, b0, b1);
+    }
+  }
+  cp_async_wait0();
+  __syncthreads();
+
+  // Reduce 8 warps across 64 rows x 16 experts = 32768 B inside smem (81920 B available)
+  float* red = reinterpret_cast<float*>(smem);
+#pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    red[(warp * 64 + q * 8 + 2 * c4) * 16 + g] = acc[q][0];
+    red[(warp * 64 + q * 8 + 2 * c4 + 1) * 16 + g] = acc[q][1];
+    red[(warp * 64 + q * 8 + 2 * c4) * 16 + g + 8] = acc[q][2];
+    red[(warp * 64 + q * 8 + 2 * c4 + 1) * 16 + g + 8] = acc[q][3];
+  }
+  __syncthreads();
+
+  {
+    const int tr = tid >> 2;
+    const int er4 = (tid & 3) * 4;
+    if (tr < M) {
+      float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+      for (int w_i = 0; w_i < 8; ++w_i) {
+        const float4 v = *reinterpret_cast<const float4*>(red + (w_i * 64 + tr) * 16 + er4);
+        s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+      }
+      __stcg(reinterpret_cast<float4*>(logits_part + ((int64_t)ks * M + tr) * E + e_base + er4), s);
+    }
+  }
+  __syncthreads();
+
+  __shared__ int s_flag;
+  if (tid == 0) s_flag = r_signal_last_reset(cnts + 1 + et, SPLIT_K - 1);
+  __syncthreads();
+  if (!s_flag) return;
+
+  float2* wc_buf = reinterpret_cast<float2*>(logits_part + (int64_t)SPLIT_K * M * E);
+  for (int idx = tid; idx < M * 16; idx += 256) {
+    const int tr = idx >> 4;
+    const int e_abs = e_base + (idx & 15);
+    bool use_vl = false;
+    if (bias_vl != nullptr && input_ids_ptr != nullptr && image_sentinel_lo > 0) {
+      const int64_t tok = ids_is_i32
+          ? static_cast<int64_t>(static_cast<const int32_t*>(input_ids_ptr)[tr])
+          : static_cast<const int64_t*>(input_ids_ptr)[tr];
+      use_vl = (tok >= image_sentinel_lo) && (tok < image_sentinel_lo + 5);
+    }
+    float lf = __ldcg(logits_part + (int64_t)tr * E + e_abs);
+#pragma unroll
+    for (int sk = 1; sk < SPLIT_K; ++sk) {
+      lf += __ldcg(logits_part + ((int64_t)sk * M + tr) * E + e_abs);
+    }
+    const float wi = r_triton_softplus_sqrt(lf);
+    float ci = wi + (use_vl ? bias_vl[e_abs] : corr_bias[e_abs]);
+    asm("{\n\t"
+        ".reg .pred %%p;\n\t"
+        "setp.num.f32 %%p, %0, %0;\n\t"
+        "selp.f32 %0, %0, 0fF149F2CA, %%p;\n\t"
+        "}"
+        : "+f"(ci));
+    __stcg(wc_buf + (int64_t)tr * E + e_abs, make_float2(wi, ci));
+  }
+  if constexpr (STOP_AFTER_WC) return;
+  __syncthreads();
+
+  if (tid == 0) s_flag = r_signal_last_reset(cnts, (E / 16) - 1);
+  __syncthreads();
+  if (!s_flag) return;
+
+  constexpr int NE = E / 32;  // 12 for E=384
+  for (int row = warp; row < M; row += 8) {
+    if (is_padding_ptr != nullptr && is_padding_ptr[row]) {
+      if (lane < TOPK) {
+        topk_weights[(int64_t)row * TOPK + lane] = 0.0f;
+        topk_ids[(int64_t)row * TOPK + lane] = static_cast<IdxT>(-1);
+      }
+    } else {
+      const float2* row_wc = wc_buf + (int64_t)row * E;
+      float wv_arr[NE], cur[NE];
+#pragma unroll
+      for (int k = 0; k < NE; ++k) {
+        const float2 v = __ldcg(row_wc + k * 32 + lane);
+        wv_arr[k] = v.x;
+        cur[k] = v.y;
+      }
+      float sel_w[TOPK];
+      uint32_t sel_id[TOPK];
+#pragma unroll
+      for (int slot = 0; slot < TOPK; ++slot) {
+        float bv = cur[0];
+        uint32_t bi = static_cast<uint32_t>(lane);
+        int bj = 0;
+#pragma unroll
+        for (int k = 1; k < NE; ++k) {
+          if (cur[k] > bv) {
+            bv = cur[k];
+            bi = static_cast<uint32_t>(k * 32 + lane);
+            bj = k;
+          }
+        }
+        float wv = bv;
+        uint32_t wi = bi;
+#pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, wv, mask);
+          const uint32_t oi = __shfl_xor_sync(0xffffffffu, wi, mask);
+          if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        float my_w = 0.0f;
+        if (bi == wi) {
+#pragma unroll
+          for (int k = 0; k < NE; ++k) {
+            if (k == bj) {
+              my_w = wv_arr[k] + 0.0f;
+              cur[k] = __uint_as_float(0xFF800000u);
+            }
+          }
+        }
+        sel_w[slot] = __shfl_sync(0xffffffffu, my_w, static_cast<int>(wi & 31u));
+        sel_id[slot] = wi;
+      }
+      const float wsum = ((sel_w[0] + sel_w[4]) + sel_w[2]) + ((sel_w[1] + sel_w[5]) + sel_w[3]);
+      const float denom = (wsum > 0.0f) ? wsum : 1.0f;
+      float scale;
+      asm("div.full.f32 %0, %1, %2;" : "=f"(scale) : "f"(routed_scaling_factor), "f"(denom));
+      if (lane < TOPK) {
+        float sw = 0.0f;
+        uint32_t sid = 0;
+#pragma unroll
+        for (int s = 0; s < TOPK; ++s) {
+          if (lane == s) { sw = sel_w[s]; sid = sel_id[s]; }
+        }
+        topk_weights[(int64_t)row * TOPK + lane] = scale * sw;
+        topk_ids[(int64_t)row * TOPK + lane] = static_cast<IdxT>(sid);
+      }
+    }
+  }
+}
+
+// Wave 53: Parallel multi-CTA TopK over wc_buf (1 warp = 1 row, zero 2nd barrier, 100% L2 hit!)
+template <int E, int TOPK, typename IdxT>
+__global__ void __launch_bounds__(256, 4) fgta_wc_topk_kernel(
+    const float2* __restrict__ wc_buf,
+    int M,
+    float* __restrict__ topk_weights,
+    IdxT* __restrict__ topk_ids,
+    float routed_scaling_factor,
+    const bool* __restrict__ is_padding_ptr) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 8 + warp;
+  if (row >= M) return;
+  if (is_padding_ptr != nullptr && is_padding_ptr[row]) {
+    if (lane < TOPK) {
+      topk_weights[(int64_t)row * TOPK + lane] = 0.0f;
+      topk_ids[(int64_t)row * TOPK + lane] = static_cast<IdxT>(-1);
+    }
+    return;
+  }
+  constexpr int NE = E / 32;  // 12 for E=384
+  const float2* row_wc = wc_buf + (int64_t)row * E;
+  float wv_arr[NE], cur[NE];
+#pragma unroll
+  for (int k = 0; k < NE; ++k) {
+    const float2 v = __ldg(row_wc + k * 32 + lane);
+    wv_arr[k] = v.x;
+    cur[k] = v.y;
+  }
+  float sel_w[TOPK];
+  uint32_t sel_id[TOPK];
+#pragma unroll
+  for (int slot = 0; slot < TOPK; ++slot) {
+    float bv = cur[0];
+    uint32_t bi = static_cast<uint32_t>(lane);
+    int bj = 0;
+#pragma unroll
+    for (int k = 1; k < NE; ++k) {
+      if (cur[k] > bv) {
+        bv = cur[k];
+        bi = static_cast<uint32_t>(k * 32 + lane);
+        bj = k;
+      }
+    }
+    float wv = bv;
+    uint32_t wi = bi;
+#pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, wv, mask);
+      const uint32_t oi = __shfl_xor_sync(0xffffffffu, wi, mask);
+      if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+    }
+    float my_w = 0.0f;
+    if (bi == wi) {
+#pragma unroll
+      for (int k = 0; k < NE; ++k) {
+        if (k == bj) {
+          my_w = wv_arr[k] + 0.0f;
+          cur[k] = __uint_as_float(0xFF800000u);
+        }
+      }
+    }
+    sel_w[slot] = __shfl_sync(0xffffffffu, my_w, static_cast<int>(wi & 31u));
+    sel_id[slot] = wi;
+  }
+  const float wsum = ((sel_w[0] + sel_w[4]) + sel_w[2]) + ((sel_w[1] + sel_w[5]) + sel_w[3]);
+  const float denom = (wsum > 0.0f) ? wsum : 1.0f;
+  float scale;
+  asm("div.full.f32 %0, %1, %2;" : "=f"(scale) : "f"(routed_scaling_factor), "f"(denom));
+  if (lane < TOPK) {
+    float sw = 0.0f;
+    uint32_t sid = 0;
+#pragma unroll
+    for (int s = 0; s < TOPK; ++s) {
+      if (lane == s) { sw = sel_w[s]; sid = sel_id[s]; }
+    }
+    topk_weights[(int64_t)row * TOPK + lane] = scale * sw;
+    topk_ids[(int64_t)row * TOPK + lane] = static_cast<IdxT>(sid);
   }
 }
 
@@ -4024,9 +4717,10 @@ void fused_gate_topk_align(
   const int K = static_cast<int>(x.size(1));
   const int E = static_cast<int>(w.size(0));
   const int topk = static_cast<int>(topk_ids.size(1));
-  TORCH_CHECK(M >= 1 && M <= 16 && (K % 512 == 0), "shape M=1..16, K%512==0");
+  TORCH_CHECK(M >= 1 && M <= 64 && (K % 512 == 0), "shape M=1..64, K%512==0");
   TORCH_CHECK(M <= 8 || (E == 384 && topk == 6 && K == 5120 && !use_sentinel),
-              "M=9..16 requires E=384, topk=6, K=5120, !use_sentinel");
+              "M=9..64 requires E=384, topk=6, K=5120, !use_sentinel");
+  TORCH_CHECK(M <= 16 || !do_align, "M=17..64 requires do_align=false");
   TORCH_CHECK(x.scalar_type() == at::kBFloat16 && w.scalar_type() == at::kBFloat16, "bf16");
   TORCH_CHECK(x.stride(1) == 1 && w.stride(1) == 1 && (x.stride(0) % 8 == 0) && (w.stride(0) % 8 == 0) &&
                   reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 &&
@@ -4141,65 +4835,167 @@ void fused_gate_topk_align(
   } while (0)
 
   if (E == 384 && topk == 6) {
-    if (M > 8) {
+    // Wave 53: Bitwise-exact SK=5 (120 CTAs, 1 wave @ occ>=2 on 108-SM GA100) + parallel multi-CTA TopK.
+    // Mode 0: legacy SK=5 1-kern; Mode 1: SK=4 1-kern; Mode 2: SK=4 2-kern;
+    // Mode 4 (default): SK=5 1-kern M<=8, SK=5 2-kern (parallel TopK) M>8 (0.00e+00 bitwise exact, 2x faster @ M=64!).
+    int fgta_mode = 4;
+    if (const char* ev = std::getenv("VLLM_DSV41_FGTA_MODE")) fgta_mode = std::atoi(ev);
+    const bool use_sk4 = (fgta_mode == 1 || fgta_mode == 2 || fgta_mode == 3);
+    auto set_smem_once = [](auto kern, int bytes) {
+      cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    };
+    if (M > 32) {
+      TORCH_CHECK(K == 5120 && !use_sentinel && !do_align && done_cnt.numel() >= 25 &&
+                      logits_scratch.numel() >= 7 * M * E,
+                  "fgta_tc_v2_m64 scratch/cnt");
+      constexpr int FGTA_M64_SMEM = 8 * 2 * 320 * 16;  // 81920 B (ST=2, occ=2)
+      const bool two_kern = (fgta_mode == 2 || fgta_mode == 3 || fgta_mode == 4);
+      auto launch_m64 = [&]<typename IdxT>() {
+        IdxT* tip = reinterpret_cast<IdxT*>(topk_ids.data_ptr());
+        if (!use_sk4 && !two_kern) {
+          auto kern = r2_router::fgta_tc_v2_m64_kernel<384, 6, 5, IdxT, 2, false>;
+          static bool _i = (set_smem_once(kern, FGTA_M64_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 5, 256, FGTA_M64_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr);
+        } else if (!use_sk4 && two_kern) {
+          auto kern = r2_router::fgta_tc_v2_m64_kernel<384, 6, 5, IdxT, 2, true>;
+          static bool _i = (set_smem_once(kern, FGTA_M64_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 5, 256, FGTA_M64_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr);
+          const float2* wc = reinterpret_cast<const float2*>(lp + (int64_t)5 * M * E);
+          r2_router::fgta_wc_topk_kernel<384, 6, IdxT><<<(M + 7) / 8, 256, 0, st>>>(
+              wc, M, twp, tip, rsf, pad_ptr);
+        } else if (!two_kern) {
+          auto kern = r2_router::fgta_tc_v2_m64_kernel<384, 6, 4, IdxT, 2, false>;
+          static bool _i = (set_smem_once(kern, FGTA_M64_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 4, 256, FGTA_M64_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr);
+        } else {
+          auto kern = r2_router::fgta_tc_v2_m64_kernel<384, 6, 4, IdxT, 2, true>;
+          static bool _i = (set_smem_once(kern, FGTA_M64_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 4, 256, FGTA_M64_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr);
+          const float2* wc = reinterpret_cast<const float2*>(lp + (int64_t)4 * M * E);
+          r2_router::fgta_wc_topk_kernel<384, 6, IdxT><<<(M + 7) / 8, 256, 0, st>>>(
+              wc, M, twp, tip, rsf, pad_ptr);
+        }
+      };
+      if (topk_ids.scalar_type() == at::kInt) launch_m64.template operator()<int32_t>();
+      else { TORCH_CHECK(topk_ids.scalar_type() == at::kLong, "ids dtype"); launch_m64.template operator()<int64_t>(); }
+    } else if (M > 16) {
+      TORCH_CHECK(K == 5120 && !use_sentinel && !do_align && done_cnt.numel() >= 25 &&
+                      logits_scratch.numel() >= 7 * M * E,
+                  "fgta_tc_v2_m32 scratch/cnt");
+      constexpr int FGTA_M32_SMEM = 8 * 2 * 192 * 16;  // 49152 B (ST=2, occ=3)
+      const bool two_kern = (fgta_mode == 2 || fgta_mode == 3 || fgta_mode == 4);
+      auto launch_m32 = [&]<typename IdxT>() {
+        IdxT* tip = reinterpret_cast<IdxT*>(topk_ids.data_ptr());
+        if (!use_sk4 && !two_kern) {
+          auto kern = r2_router::fgta_tc_v2_m32_kernel<384, 6, 5, IdxT, 2, false>;
+          static bool _i = (set_smem_once(kern, FGTA_M32_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 5, 256, FGTA_M32_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr);
+        } else if (!use_sk4 && two_kern) {
+          auto kern = r2_router::fgta_tc_v2_m32_kernel<384, 6, 5, IdxT, 2, true>;
+          static bool _i = (set_smem_once(kern, FGTA_M32_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 5, 256, FGTA_M32_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr);
+          const float2* wc = reinterpret_cast<const float2*>(lp + (int64_t)5 * M * E);
+          r2_router::fgta_wc_topk_kernel<384, 6, IdxT><<<(M + 7) / 8, 256, 0, st>>>(
+              wc, M, twp, tip, rsf, pad_ptr);
+        } else if (!two_kern) {
+          auto kern = r2_router::fgta_tc_v2_m32_kernel<384, 6, 4, IdxT, 2, false>;
+          static bool _i = (set_smem_once(kern, FGTA_M32_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 4, 256, FGTA_M32_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr);
+        } else {
+          auto kern = r2_router::fgta_tc_v2_m32_kernel<384, 6, 4, IdxT, 2, true>;
+          static bool _i = (set_smem_once(kern, FGTA_M32_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 4, 256, FGTA_M32_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr);
+          const float2* wc = reinterpret_cast<const float2*>(lp + (int64_t)4 * M * E);
+          r2_router::fgta_wc_topk_kernel<384, 6, IdxT><<<(M + 7) / 8, 256, 0, st>>>(
+              wc, M, twp, tip, rsf, pad_ptr);
+        }
+      };
+      if (topk_ids.scalar_type() == at::kInt) launch_m32.template operator()<int32_t>();
+      else { TORCH_CHECK(topk_ids.scalar_type() == at::kLong, "ids dtype"); launch_m32.template operator()<int64_t>(); }
+    } else if (M > 8) {
       TORCH_CHECK(K == 5120 && !use_sentinel && done_cnt.numel() >= 25 &&
                       logits_scratch.numel() >= 7 * M * E,
                   "fgta_tc_v2_m16 scratch/cnt");
       constexpr int FGTA_M16_SMEM = 8 * 2 * 128 * 16;  // 32768 B (ST=2, occ=4)
-      if (topk_ids.scalar_type() == at::kInt) {
-        auto kern = r2_router::fgta_tc_v2_m16_kernel<384, 6, 5, int32_t, 2>;
-        static bool init = [&] {
-          cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, FGTA_M16_SMEM);
-          return true;
-        }();
-        (void)init;
-        kern<<<(384 / 16) * 5, 256, FGTA_M16_SMEM, st>>>(
-            xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp,
-            reinterpret_cast<int32_t*>(topk_ids.data_ptr()), rsf, cntp,
-            ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr,
-            do_align, (int)local_e, emap_ptr, sorted_ptr, cap, eids_ptr, nb, ntpp_ptr);
-      } else {
-        TORCH_CHECK(topk_ids.scalar_type() == at::kLong, "ids dtype");
-        auto kern = r2_router::fgta_tc_v2_m16_kernel<384, 6, 5, int64_t, 2>;
-        static bool init = [&] {
-          cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, FGTA_M16_SMEM);
-          return true;
-        }();
-        (void)init;
-        kern<<<(384 / 16) * 5, 256, FGTA_M16_SMEM, st>>>(
-            xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp,
-            reinterpret_cast<int64_t*>(topk_ids.data_ptr()), rsf, cntp,
-            ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr,
-            do_align, (int)local_e, emap_ptr, sorted_ptr, cap, eids_ptr, nb, ntpp_ptr);
-      }
+      const bool two_kern = ((fgta_mode == 2 || fgta_mode == 4) && !do_align);
+      auto launch_m16 = [&]<typename IdxT>() {
+        IdxT* tip = reinterpret_cast<IdxT*>(topk_ids.data_ptr());
+        if (!use_sk4 && !two_kern) {
+          auto kern = r2_router::fgta_tc_v2_m16_kernel<384, 6, 5, IdxT, 2, false>;
+          static bool _i = (set_smem_once(kern, FGTA_M16_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 5, 256, FGTA_M16_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr,
+              do_align, (int)local_e, emap_ptr, sorted_ptr, cap, eids_ptr, nb, ntpp_ptr);
+        } else if (!use_sk4 && two_kern) {
+          auto kern = r2_router::fgta_tc_v2_m16_kernel<384, 6, 5, IdxT, 2, true>;
+          static bool _i = (set_smem_once(kern, FGTA_M16_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 5, 256, FGTA_M16_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr,
+              false, (int)local_e, emap_ptr, sorted_ptr, cap, eids_ptr, nb, ntpp_ptr);
+          const float2* wc = reinterpret_cast<const float2*>(lp + (int64_t)5 * M * E);
+          r2_router::fgta_wc_topk_kernel<384, 6, IdxT><<<(M + 7) / 8, 256, 0, st>>>(
+              wc, M, twp, tip, rsf, pad_ptr);
+        } else if (!two_kern) {
+          auto kern = r2_router::fgta_tc_v2_m16_kernel<384, 6, 4, IdxT, 2, false>;
+          static bool _i = (set_smem_once(kern, FGTA_M16_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 4, 256, FGTA_M16_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr,
+              do_align, (int)local_e, emap_ptr, sorted_ptr, cap, eids_ptr, nb, ntpp_ptr);
+        } else {
+          auto kern = r2_router::fgta_tc_v2_m16_kernel<384, 6, 4, IdxT, 2, true>;
+          static bool _i = (set_smem_once(kern, FGTA_M16_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 4, 256, FGTA_M16_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr,
+              false, (int)local_e, emap_ptr, sorted_ptr, cap, eids_ptr, nb, ntpp_ptr);
+          const float2* wc = reinterpret_cast<const float2*>(lp + (int64_t)4 * M * E);
+          r2_router::fgta_wc_topk_kernel<384, 6, IdxT><<<(M + 7) / 8, 256, 0, st>>>(
+              wc, M, twp, tip, rsf, pad_ptr);
+        }
+      };
+      if (topk_ids.scalar_type() == at::kInt) launch_m16.template operator()<int32_t>();
+      else { TORCH_CHECK(topk_ids.scalar_type() == at::kLong, "ids dtype"); launch_m16.template operator()<int64_t>(); }
     } else if (K == 5120 && !use_sentinel && done_cnt.numel() >= 25 &&
                logits_scratch.numel() >= 7 * M * E) {
-      if (topk_ids.scalar_type() == at::kInt) {
-        auto kern = r2_router::fgta_tc_v2_kernel<384, 6, 5, int32_t, 3>;
-        static bool init = [&] {
-          cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, FGTA_SMEM);
-          return true;
-        }();
-        (void)init;
-        kern<<<(384 / 16) * 5, 256, FGTA_SMEM, st>>>(
-            xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp,
-            reinterpret_cast<int32_t*>(topk_ids.data_ptr()), rsf, cntp,
-            ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr,
-            do_align, (int)local_e, emap_ptr, sorted_ptr, cap, eids_ptr, nb, ntpp_ptr);
-      } else {
-        TORCH_CHECK(topk_ids.scalar_type() == at::kLong, "ids dtype");
-        auto kern = r2_router::fgta_tc_v2_kernel<384, 6, 5, int64_t, 3>;
-        static bool init = [&] {
-          cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, FGTA_SMEM);
-          return true;
-        }();
-        (void)init;
-        kern<<<(384 / 16) * 5, 256, FGTA_SMEM, st>>>(
-            xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp,
-            reinterpret_cast<int64_t*>(topk_ids.data_ptr()), rsf, cntp,
-            ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr,
-            do_align, (int)local_e, emap_ptr, sorted_ptr, cap, eids_ptr, nb, ntpp_ptr);
-      }
+      auto launch_m8 = [&]<typename IdxT>() {
+        IdxT* tip = reinterpret_cast<IdxT*>(topk_ids.data_ptr());
+        if (!use_sk4) {
+          auto kern = r2_router::fgta_tc_v2_kernel<384, 6, 5, IdxT, 3>;
+          static bool _i = (set_smem_once(kern, FGTA_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 5, 256, FGTA_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr,
+              do_align, (int)local_e, emap_ptr, sorted_ptr, cap, eids_ptr, nb, ntpp_ptr);
+        } else {
+          auto kern = r2_router::fgta_tc_v2_kernel<384, 6, 4, IdxT, 3>;
+          static bool _i = (set_smem_once(kern, FGTA_SMEM), true); (void)_i;
+          kern<<<(384 / 16) * 4, 256, FGTA_SMEM, st>>>(
+              xp, wp, lp, M, K, x.stride(0), w.stride(0), bp, twp, tip, rsf, cntp,
+              ids_ptr, ids_is_i32, bvl_ptr, image_sentinel_lo, pad_ptr,
+              do_align, (int)local_e, emap_ptr, sorted_ptr, cap, eids_ptr, nb, ntpp_ptr);
+        }
+      };
+      if (topk_ids.scalar_type() == at::kInt) launch_m8.template operator()<int32_t>();
+      else { TORCH_CHECK(topk_ids.scalar_type() == at::kLong, "ids dtype"); launch_m8.template operator()<int64_t>(); }
     } else if (topk_ids.scalar_type() == at::kInt) {
       LAUNCH_FGTA(384, 6, 4, int32_t);
     } else {
@@ -4339,6 +5135,7 @@ TORCH_LIBRARY(_dsv41_r2_C, m) {
   m.def("pcie_ar_run(int handle_id, Tensor inp, Tensor(a!) out, int stage_mode, int n_ctas) -> ()");
   m.def("woa_mxfp8_splitk(Tensor x, Tensor w_u8, Tensor s_u8, bool bf16_mul, int split, Tensor(a!) part, Tensor(b!) tile_cnt, Tensor(c!) y) -> ()");
   m.def("woa_marlin_ksplit(Tensor x, Tensor w_marlin, Tensor s_marlin, Tensor(a!) part, Tensor(b!) out) -> ()");
+  m.def("woa_marlin_ksplit_cfg(Tensor x, Tensor w_marlin, Tensor s_marlin, Tensor(a!) part, Tensor(b!) out, int cfg) -> ()");
   m.def("tp_greedy_local_argmax(Tensor local_logits, int valid_cols, int vocab_offset, Tensor(a!) out_stats) -> ()");
   m.def("tp_greedy_nonspec(Tensor gathered_stats, int tp_size, Tensor(a!) sampled_out) -> ()");
   m.def("tp_greedy_spec_verify(Tensor gathered_stats, Tensor verify_draft_sampled, Tensor cu_num_logits, int tp_size, Tensor(a!) sampled_out, Tensor(b!) num_sampled_out) -> ()");
@@ -4355,6 +5152,7 @@ TORCH_LIBRARY_IMPL(_dsv41_r2_C, CUDA, m) {
   m.impl("pcie_ar_run", &dsv41_r2::pcie_ar_run);
   m.impl("woa_mxfp8_splitk", &dsv41_r2::woa_mxfp8_splitk);
   m.impl("woa_marlin_ksplit", &dsv41_r2::woa_marlin_ksplit);
+  m.impl("woa_marlin_ksplit_cfg", &dsv41_r2::woa_marlin_ksplit_cfg);
   m.impl("tp_greedy_local_argmax", &dsv41_r2::tp_greedy_local_argmax);
   m.impl("tp_greedy_nonspec", &dsv41_r2::tp_greedy_nonspec);
   m.impl("tp_greedy_spec_verify", &dsv41_r2::tp_greedy_spec_verify);

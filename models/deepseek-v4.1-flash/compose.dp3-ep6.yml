@@ -1,0 +1,116 @@
+# DeepSeek-V4.1-Flash on 6x SM80 80G (TP=2 x DP=3 x EP=6, DCP=1):
+#   - Backbone (40 layers, 384 experts): TP=2 x DP=3 x EP=6 (64 experts/GPU, NI=2304, SP=True)
+#   - DSpark (3 layers, 128 experts): local PIX TP=2 x DP=3 (EP=1, NI=1152, 0 cross-DP comm)
+#   - Per-GPU weights ~56 GiB -> 16 GB/GPU KV cache (~16M tokens/DP, ~48M tokens total across DP=3)
+#   - Cross-DP zero-copy shared Engram tmpfs (/mnt/engram-shm, single 188.83 GiB host copy)
+#   - Vision tower + embed_tokens stay resident in GPU HBM (>=6 sharded GPUs)
+#
+# One-time host prep before `up -d` (same shared Engram tmpfs as compose.pd.yml;
+# mpol=interleave balances UVA lookup bandwidth across dual-socket NUMA nodes):
+#   sudo mkdir -p /mnt/engram-shm
+#   sudo mount -t tmpfs -o size=195G,mpol=interleave tmpfs /mnt/engram-shm
+#   python3 models/deepseek-v4.1-flash/scripts/prepare-engram-shm.py \
+#     --model-dir /root/app/models/DeepSeek-V4.1-Flash-1017 \
+#     --out-dir /mnt/engram-shm
+#
+# Start (pass --in-pod=0 --podman-run-args=--ipc=host with podman-compose 1.x):
+#   podman-compose --in-pod=0 --podman-run-args=--ipc=host \
+#     -f compose.dp3-ep6.yml --env-file .env.dp3-ep6 up -d
+x-podman:
+  in_pod: false
+
+services:
+  deepseek-v4.1-flash-dp3-ep6:
+    image: ${VLLM_IMAGE:-ghcr.io/canoziia/vllm-sm80:latest}
+    container_name: deepseek-v4.1-flash-dp3-ep6
+    restart: "no"
+    stop_grace_period: 5m
+    network_mode: host
+    ipc: host
+    pid: host
+    pids_limit: -1
+    privileged: true
+    devices:
+      - nvidia.com/gpu=${DSV41_GPU_0:-0}
+      - nvidia.com/gpu=${DSV41_GPU_1:-1}
+      - nvidia.com/gpu=${DSV41_GPU_2:-2}
+      - nvidia.com/gpu=${DSV41_GPU_3:-3}
+      - nvidia.com/gpu=${DSV41_GPU_4:-4}
+      - nvidia.com/gpu=${DSV41_GPU_5:-5}
+    security_opt:
+      - label=disable
+      - apparmor=unconfined
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    environment:
+      CUDA_DEVICE_ORDER: "PCI_BUS_ID"
+      CUDA_VISIBLE_DEVICES: "${DSV41_GPU_0:-0},${DSV41_GPU_1:-1},${DSV41_GPU_2:-2},${DSV41_GPU_3:-3},${DSV41_GPU_4:-4},${DSV41_GPU_5:-5}"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+      HF_HUB_OFFLINE: "1"
+      VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+      VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: "64"
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:False"
+      NCCL_IB_DISABLE: "1"
+      NCCL_P2P_LEVEL: "SYS"
+      RAYON_NUM_THREADS: "8"
+      OMP_NUM_THREADS: "4"
+      VLLM_DSV41_OPT_PROFILE: "${VLLM_DSV41_OPT_PROFILE:-tp2_dp3_ep6}"
+      VLLM_DSV41_DSPARK_DISABLE_EP: "${VLLM_DSV41_DSPARK_DISABLE_EP:-1}"
+      VLLM_DSV41_ENGRAM_SHM_DIR: "/engram-shm"
+      VLLM_DSV41_ENGRAM_SHM_REGISTER: "1"
+      PYTHONUNBUFFERED: "1"
+      TMPDIR: /root/.cache/tmp
+    volumes:
+      - ${MODEL_ROOT:-/root/app/models}:/models:ro
+      - ${VLLM_CACHE:-/root/app/.tmp-dp3-ep6/cache}:/root/.cache
+      - ${ENGRAM_SHM_DIR:-/mnt/engram-shm}:/engram-shm:rw
+    command:
+      - /models/${DSV41_MODEL_DIR:-DeepSeek-V4.1-Flash-1017}
+      - --host=0.0.0.0
+      - --port=${VLLM_PORT:-8000}
+      - --api-server-count=${VLLM_API_SERVER_COUNT:-1}
+      - --renderer-num-workers=${VLLM_RENDERER_NUM_WORKERS:-4}
+      - --sse-keep-alive-interval=${VLLM_SSE_KEEP_ALIVE_INTERVAL:-15}
+      - --served-model-name=deepseek-ai/DeepSeek-V4.1-Flash
+      - --trust-remote-code
+      - --disable-custom-all-reduce
+      - --dtype=bfloat16
+      - --tensor-parallel-size=2
+      - --data-parallel-size=3
+      - --enable-expert-parallel
+      - --expert-placement-strategy=round_robin
+      - --all2all-backend=${VLLM_ALL2ALL_BACKEND:-allgather_reducescatter}
+      - --decode-context-parallel-size=${VLLM_DCP_SIZE:-1}
+      - --pipeline-parallel-size=1
+      - --max-model-len=${VLLM_MAX_MODEL_LEN:-1048576}
+      - --max-num-seqs=${VLLM_MAX_NUM_SEQS:-64}
+      - --max-num-batched-tokens=${VLLM_MAX_NUM_BATCHED_TOKENS:-4096}
+      - --scheduling-policy=${VLLM_SCHEDULING_POLICY:-fcfs}
+      - --long-prefill-token-threshold=${VLLM_LONG_PREFILL_TOKEN_THRESHOLD:-4096}
+      - --long-prefill-token-threshold-adaptive
+      - --kv-cache-dtype=auto
+      - --kv-cache-memory=${VLLM_KV_CACHE_MEMORY:-10000000000}
+      - '--compilation-config={"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":384}'
+      - --enable-prefix-caching
+      - --enable-prompt-tokens-details
+      - '--engram-config={"cpu_offload":true}'
+      - '--speculative-config={"method":"dspark","num_speculative_tokens":5,"use_local_argmax_reduction":true,"enable_adaptive_verification":${VLLM_ADAPTIVE_VERIFICATION:-true},"adaptive_verification_decay":${VLLM_ADAPTIVE_VERIFICATION_DECAY:-0.95}}'
+      - --per-request-spec-decode-metrics=detailed
+      - --tokenizer-mode=deepseek_v41
+      - --enable-auto-tool-choice
+      - '--structured-outputs-config={"backend":"auto","disable_any_whitespace":false}'
+      - --tool-call-parser=deepseek_v41
+      - --reasoning-parser=deepseek_v41
+      - --shutdown-timeout=30
+      - --api-key=${VLLM_API_KEY:?set VLLM_API_KEY in .env.dp3-ep6}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-H", "Authorization: Bearer ${VLLM_API_KEY}", "http://127.0.0.1:${VLLM_PORT:-8000}/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15m
+      retries: 3
