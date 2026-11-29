@@ -177,7 +177,8 @@ def dsv4_topk(
                 if fast_res is not None:
                     return fast_res
         if (
-            (num_experts, topk) in ((128, 3), (256, 6), (384, 6))
+            current_platform.is_cuda()
+            and (num_experts, topk) in ((128, 3), (256, 6), (384, 6))
             and gating_output.is_cuda
             and gating_output.is_contiguous()
             and gating_output.dtype == torch.float32

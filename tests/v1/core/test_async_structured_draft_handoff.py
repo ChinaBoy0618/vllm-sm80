@@ -40,6 +40,7 @@ def test_async_structured_draft_handoff_without_prior_output(
         is_prefill_chunk=False,
         use_structured_output=structured,
         num_output_placeholders=prior_placeholders,
+        num_output_placeholder_steps=0,
         spec_token_ids=[],
     )
     scheduler.requests = {"req": request}

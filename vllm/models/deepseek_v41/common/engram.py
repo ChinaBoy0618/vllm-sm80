@@ -2322,7 +2322,9 @@ class ParallelEngramEmbedding(nn.Module):
         return self._default_cpu_threads
 
     def should_use_cpu_prefetch(self, num_tokens: int) -> bool:
-        if self._shm_cpu_only:
+        if not self.cpu_offload:
+            return False
+        if getattr(self, "_shm_cpu_only", False):
             return (
                 self.cpu_offload
                 and not self.packed_fp4
@@ -3318,6 +3320,9 @@ class Engram(nn.Module):
     _prefetch_stream: torch.cuda.Stream | None = None
     _prefetch_done: torch.cuda.Event | None = None
     _batch: EngramBatch | None = None
+    _pending_cpu_task: _AsyncPrefetchTask | None = None
+    _prefetched_dp_recv: torch.Tensor | None = None
+    _prefetched_dp_slot: int = 0
     # A model's own TP all-gather of a 2-D tensor's last dimension for the
     # TP-sharded heads and wkv output (set_column_gather); None uses the TP
     # group's.

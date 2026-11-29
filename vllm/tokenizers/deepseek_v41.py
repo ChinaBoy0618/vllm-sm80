@@ -136,9 +136,13 @@ def _normalize_messages(
                 message["_tool_references"] = tool_references
         elif content is not None:
             message["content"] = text_escape(content)
-        # Tool call names and arguments are plain text for every token.
+        # Tool call names, namespaces, and arguments are plain text for every token.
         for tool_call in message.get("tool_calls") or []:
+            if tool_call.get("namespace") is not None:
+                tool_call["namespace"] = _escape_deep(tool_call["namespace"], escape)
             function = tool_call["function"]
+            if function.get("namespace") is not None:
+                function["namespace"] = _escape_deep(function["namespace"], escape)
             function["name"] = escape(function.get("name"))
             # The same parsing as the encoder, so what it renders is escaped.
             function["arguments"] = _escape_deep(
