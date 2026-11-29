@@ -170,6 +170,49 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(msgspec.msgpack.decode(raw, type=LayoutHints),
                          {"kv_layout": "NHD", "mp_worker_rank": 3})
 
+    def test_exact_chunk_multiple_swa_fix_in_connector(self):
+        # 0011: exact chunk-multiple hits must drop the final chunk and release
+        # its lookup lock instead of returning len(all_token_ids) - 1.
+        connector = sys.modules[LMCacheMPConnector.__module__]
+        src = inspect.getsource(connector)
+        self.assertIn("free_lookup_locks", src)
+        self.assertIn("ret == len(request.all_token_ids)", src)
+
+    def test_failed_retrieve_reports_transfer_results(self):
+        # 0012: retrieve failures must be surfaced via
+        # KVConnectorTransferResults.failed_recving (and NOT invalid_block_ids)
+        # on vLLM builds that provide KVConnectorTransferResults.
+        from lmcache.integration.vllm import lmcache_mp_connector as conn_mod
+        from lmcache.integration.vllm.vllm_multi_process_adapter import (
+            LMCacheMPWorkerAdapter,
+        )
+
+        adapter = object.__new__(LMCacheMPWorkerAdapter)
+        adapter.error_block_ids = {10, 11}
+        adapter.failed_retrieve_req_ids = {"req-failed"}
+
+        connector = object.__new__(LMCacheMPConnector)
+        connector.worker_adapter = adapter
+        connector.get_finished = lambda finished_req_ids: ({"req-send"}, {"req-ok"})
+
+        if conn_mod.KVConnectorTransferResults is not None:
+            res = connector.get_transfer_results(set())
+            self.assertEqual(res.finished_sending, {"req-send"})
+            self.assertEqual(res.finished_recving, {"req-ok", "req-failed"})
+            self.assertEqual(res.failed_recving, {"req-failed"})
+            # Drained after first read
+            self.assertEqual(adapter.get_failed_retrieve_req_ids(), set())
+            # Must drain error_block_ids and return empty set to avoid
+            # multi-KV-group RuntimeError in vLLM scheduler.
+            self.assertEqual(connector.get_block_ids_with_load_errors(), set())
+            self.assertEqual(adapter.error_block_ids, set())
+        else:
+            # Older vLLM in official lmcache-server image: fallback preserves
+            # block-level errors while worker adapter still tracks/drains reqs.
+            self.assertEqual(adapter.get_failed_retrieve_req_ids(), {"req-failed"})
+            self.assertEqual(adapter.get_failed_retrieve_req_ids(), set())
+            self.assertEqual(connector.get_block_ids_with_load_errors(), {10, 11})
+
 
 if __name__ == "__main__":
     unittest.main()

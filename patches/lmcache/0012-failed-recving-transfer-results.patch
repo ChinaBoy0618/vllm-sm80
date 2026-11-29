@@ -1,0 +1,121 @@
+--- a/lmcache/integration/vllm/vllm_multi_process_adapter.py
++++ b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+@@ -1287,6 +1287,10 @@ class LMCacheMPSchedulerAdapter:
+         # Block IDs that failed due to retrieve timeout
+         self.error_block_ids: set[int] = set()
+ 
++        # Request IDs whose retrieve failed (used by vLLM's
++        # KVConnectorTransferResults.failed_recving on multi-KV-group models).
++        self.failed_retrieve_req_ids: set[str] = set()
++
+         # Retrieve request ids dropped by the unhealthy early-return of
+         # submit_retrieve_request. get_finished must still report each id
+         # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS.
+@@ -1681,6 +1685,7 @@ class LMCacheMPWorkerAdapter:
+ 
+         if not self.is_healthy:
+             self.error_block_ids.update(op.flat_block_ids)
++            self.failed_retrieve_req_ids.add(request_id)
+             self._dropped_retrieves.add(request_id)
+             return
+ 
+@@ -1868,6 +1873,7 @@ class LMCacheMPWorkerAdapter:
+             ) in self.retrieve_futures.items():
+                 finished_retrieves.add(request_id)
+                 self.error_block_ids.update(r_block_ids)
++                self.failed_retrieve_req_ids.add(request_id)
+             self.store_futures.clear()
+             self.retrieve_futures.clear()
+             self.store_events.clear()
+@@ -1918,6 +1924,7 @@ class LMCacheMPWorkerAdapter:
+ 
+             if not r_result:
+                 self.error_block_ids.update(r_block_ids)
++                self.failed_retrieve_req_ids.add(request_id)
+                 logger.error(
+                     "Something went wrong when processing the "
+                     "retrieve request for request_id=%s, result=%s",
+@@ -1996,6 +2003,7 @@ class LMCacheMPWorkerAdapter:
+             ) in self.retrieve_futures.items():
+                 finished_retrieves.add(request_id)
+                 self.error_block_ids.update(r_block_ids)
++                self.failed_retrieve_req_ids.add(request_id)
+             self.store_futures.clear()
+             self.retrieve_futures.clear()
+             self.store_events.clear()
+@@ -2039,6 +2047,7 @@ class LMCacheMPWorkerAdapter:
+ 
+             if not r_result:
+                 self.error_block_ids.update(r_block_ids)
++                self.failed_retrieve_req_ids.add(request_id)
+                 logger.error(
+                     "Something went wrong when processing the "
+                     "retrieve request for request_id=%s, result=%s",
+@@ -2103,6 +2112,15 @@ class LMCacheMPWorkerAdapter:
+         self.error_block_ids.clear()
+         return errors
+ 
++    def get_failed_retrieve_req_ids(self) -> set[str]:
++        """
++        Returns the request IDs whose retrieve failed, then clears the
++        internal set.
++        """
++        failed = self.failed_retrieve_req_ids
++        self.failed_retrieve_req_ids = set()
++        return failed
++
+     def handle_preemptions(self, need_flush_before_forward: bool) -> None:
+         """Handle worker-side preemption hints from connector metadata.
+ 
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -22,6 +22,14 @@ except ImportError:
+     class SupportsHMA:  # type: ignore[no-redef]
+         pass
+ 
++try:
++    # Third Party
++    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
++        KVConnectorTransferResults,
++    )
++except ImportError:
++    KVConnectorTransferResults = None  # type: ignore[assignment,misc]
++
+ 
+ # Third Party
+ from vllm.v1.attention.backend import AttentionMetadata
+@@ -973,6 +981,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         # logger.error("Finished req ids: %s, %s", val[0], val[1])
+         return val
+ 
++    def get_transfer_results(self, finished_req_ids: set[str]):
++        finished_sending, finished_recving = self.get_finished(finished_req_ids)
++        failed_recving = self.worker_adapter.get_failed_retrieve_req_ids()
++        finished_recving_set = set(finished_recving or ())
++        if failed_recving:
++            finished_recving_set.update(failed_recving)
++        return KVConnectorTransferResults(
++            finished_sending=set(finished_sending or ()),
++            finished_recving=finished_recving_set,
++            failed_recving=failed_recving,
++        )
++
+     def build_connector_worker_meta(self):
+         if not self.lazy_offload:
+             return None
+@@ -1002,7 +1026,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             - Sync loading: failed blocks should be reported in the forward
+               pass in which they are detected.
+         """
+-        return self.worker_adapter.get_block_ids_with_load_errors()
++        errors = self.worker_adapter.get_block_ids_with_load_errors()
++        if KVConnectorTransferResults is not None:
++            # vLLM >= 87d2ad0e raises RuntimeError when block-level
++            # invalid_block_ids are reported on multi-KV-cache-group models
++            # (e.g., DeepSeek-V4.1) and expects request-level failures via
++            # KVConnectorTransferResults.failed_recving instead.
++            return set()
++        return errors
+ 
+     def shutdown(self):
+         """

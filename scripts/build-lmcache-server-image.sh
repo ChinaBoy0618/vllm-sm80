@@ -21,6 +21,17 @@ REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$REPO_ROOT/manifests/lmcache.env"
 ENGINE=${CONTAINER_ENGINE:-podman}
 REVISION=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo nogit)
+INPUTS_SHA=$(
+  {
+    cat "$REPO_ROOT/manifests/lmcache.env"
+    cat "$REPO_ROOT/scripts/apply-lmcache-patches.sh"
+    cat "$REPO_ROOT/patches/lmcache/series"
+    while IFS= read -r patch_name; do
+      [[ -n "$patch_name" && ${patch_name:0:1} != "#" ]] || continue
+      cat "$REPO_ROOT/patches/lmcache/$patch_name"
+    done < "$REPO_ROOT/patches/lmcache/series"
+  } | sha256sum | awk '{print $1}'
+)
 IMAGE_BASE=${LMCACHE_SERVER_IMAGE_BASE:-localhost/lmcache-server}
 OUTPUT_IMAGE=${OUTPUT_IMAGE:-$IMAGE_BASE:$REVISION}
 KEEP_WORKDIR=${KEEP_WORKDIR:-0}
@@ -74,7 +85,8 @@ LABEL org.opencontainers.image.source="https://github.com/canoziia/vllm-sm80" \
       io.canoziia.lmcache.source="$LMCACHE_SOURCE_REPO@$LMCACHE_SOURCE_COMMIT" \
       io.canoziia.lmcache.official-image="$LMCACHE_OFFICIAL_IMAGE" \
       io.canoziia.lmcache.payload-image="$LMCACHE_PAYLOAD_IMAGE" \
-      io.canoziia.lmcache.patch-series="patches/lmcache/series"
+      io.canoziia.lmcache.patch-series="patches/lmcache/series" \
+      io.canoziia.lmcache.inputs-sha256="$INPUTS_SHA"
 CONTAINERFILE
 
 if [[ -n $PREPARE_CONTEXT_ONLY ]]; then

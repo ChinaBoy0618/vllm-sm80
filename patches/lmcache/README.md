@@ -109,6 +109,18 @@ rather than mixes with any base image package. Verify at runtime that
       DeepSeek-V4.1 SWA bounded-replay block-alignment never underflows
       `RETRIEVE` block IDs.
 
+12. `0012-failed-recving-transfer-results.patch`
+    - implements `LMCacheMPConnector.get_transfer_results()` using vLLM's
+      `KVConnectorTransferResults(finished_sending, finished_recving, failed_recving)`
+      and tracks failed retrieve request IDs in `LMCacheMPWorkerAdapter`;
+    - drains `error_block_ids` and returns `set()` from
+      `get_block_ids_with_load_errors()` when `KVConnectorTransferResults` is
+      available, preventing vLLM (`>= 87d2ad0e`) from raising a fatal
+      `RuntimeError` on multi-KV-cache-group models (such as DeepSeek-V4.1) if
+      any retrieve fails or times out;
+    - keeps backward compatibility (`KVConnectorTransferResults = None` fallback)
+      for the older vLLM bundled inside the official LMCache server image.
+
 The server-image build runs `scripts/test-lmcache-patches.py`. It checks native
 extension ABI, salt isolation, mixed-size native-FS round trips, six-rank
 layout lifetime, and existing-file adoption. The DeepSeek client build also
