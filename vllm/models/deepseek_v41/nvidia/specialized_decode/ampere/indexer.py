@@ -113,16 +113,17 @@ def init_ampere_all_gather(vllm_config: VllmConfig) -> None:
         ampere_peer_topology,
         default_ampere_ag_capacity,
     )
+    from .columns import _column_gather_max_row_bytes
 
     group = get_tp_group()
     topo = ampere_peer_topology() or "pcie"
-    # On cross-RC PCIe topologies (e.g., AMD EPYC Rome NODE), All-to-All
-    # AmpereAllGather for 8 KB/row decode top-k indices triggers NBIO
-    # posted-write credit starvation under long-context concurrency; fall back
-    # to NCCL Ring (matching columns.py).
-    if topo == "pcie_node":
-        return
     row_bytes = vllm_config.model_config.hf_config.index_topk * 4
+    # Follow the same per-row byte cap as columns.py (defaults to 64B on
+    # pcie_node + AMD Family 23 / EPYC Rome; uncapped on Milan/Genoa/Intel,
+    # overridable via VLLM_DSV41_AMPERE_COLUMN_GATHER_MAX_ROW_BYTES).
+    max_row_bytes = _column_gather_max_row_bytes(topo)
+    if max_row_bytes is not None and row_bytes > max_row_bytes:
+        return
     max_cg_rows = max(
         MAX_ROWS,
         int(vllm_config.compilation_config.max_cudagraph_capture_size or MAX_ROWS),
