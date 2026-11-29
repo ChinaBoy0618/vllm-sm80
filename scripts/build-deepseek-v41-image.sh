@@ -3,8 +3,11 @@ set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 MODEL_DIR="$REPO_ROOT/models/deepseek-v4.1-flash"
+_ENV_BASE_IMAGE=${BASE_IMAGE:-}
 # shellcheck disable=SC1091
 source "$REPO_ROOT/manifests/vllm.env"
+BASE_IMAGE=${_ENV_BASE_IMAGE:-$BASE_IMAGE}
+VLLM_PKG_DIR="/usr/local/lib/python${VLLM_EXPECTED_PYTHON}/dist-packages/vllm"
 # shellcheck disable=SC1091
 source "$REPO_ROOT/manifests/lmcache.env"
 ENGINE=${CONTAINER_ENGINE:-podman}
@@ -234,25 +237,25 @@ COPY dsv41_swa/ /tmp/dsv41_swa/
 COPY dsv41_r2/ /tmp/dsv41_r2/
 COPY dsv41_pcie_dma/ /tmp/dsv41_pcie_dma/
 RUN (command -v g++ >/dev/null || (apt-get update -y && apt-get install -y --no-install-recommends g++ && rm -rf /var/lib/apt/lists/*)) \\
-    && bash /tmp/dsv4_moe/build.sh /usr/local/lib/python3.12/dist-packages/vllm \\
-    && rm -rf /usr/local/lib/python3.12/dist-packages/vllm/build /tmp/dsv4_moe /root/.cache/torch_extensions \\
-    && test -f /usr/local/lib/python3.12/dist-packages/vllm/_dsv4_moe_C.abi3.so \\
-    && bash /tmp/dsv41_indexer/build.sh /usr/local/lib/python3.12/dist-packages/vllm \\
-    && rm -rf /usr/local/lib/python3.12/dist-packages/vllm/build /tmp/dsv41_indexer /root/.cache/torch_extensions \\
-    && test -f /usr/local/lib/python3.12/dist-packages/vllm/_dsv41_indexer_C.abi3.so \\
+    && bash /tmp/dsv4_moe/build.sh $VLLM_PKG_DIR \\
+    && rm -rf $VLLM_PKG_DIR/build /tmp/dsv4_moe /root/.cache/torch_extensions \\
+    && test -f $VLLM_PKG_DIR/_dsv4_moe_C.abi3.so \\
+    && bash /tmp/dsv41_indexer/build.sh $VLLM_PKG_DIR \\
+    && rm -rf $VLLM_PKG_DIR/build /tmp/dsv41_indexer /root/.cache/torch_extensions \\
+    && test -f $VLLM_PKG_DIR/_dsv41_indexer_C.abi3.so \\
     && bash /tmp/dsv41_dense_mxfp8/build.sh /tmp/dsv41_dense_mxfp8/out --name _dsv41_dense_mxfp8 /tmp/dsv41_dense_mxfp8/dense_mxfp8.cu \\
-    && cp /tmp/dsv41_dense_mxfp8/out/_dsv41_dense_mxfp8.so /usr/local/lib/python3.12/dist-packages/vllm/_dsv41_dense_mxfp8.so \\
+    && cp /tmp/dsv41_dense_mxfp8/out/_dsv41_dense_mxfp8.so $VLLM_PKG_DIR/_dsv41_dense_mxfp8.so \\
     && rm -rf /tmp/dsv41_dense_mxfp8 /root/.cache/torch_extensions \\
-    && test -f /usr/local/lib/python3.12/dist-packages/vllm/_dsv41_dense_mxfp8.so \\
-    && bash /tmp/dsv41_swa/build.sh /usr/local/lib/python3.12/dist-packages/vllm \\
-    && rm -rf /usr/local/lib/python3.12/dist-packages/vllm/build_swa /tmp/dsv41_swa /root/.cache/torch_extensions \\
-    && test -f /usr/local/lib/python3.12/dist-packages/vllm/_dsv41_swa_C.abi3.so \\
-    && bash /tmp/dsv41_r2/build.sh /usr/local/lib/python3.12/dist-packages/vllm \\
-    && rm -rf /usr/local/lib/python3.12/dist-packages/vllm/build_r2 /tmp/dsv41_r2 /root/.cache/torch_extensions \\
-    && test -f /usr/local/lib/python3.12/dist-packages/vllm/_dsv41_r2_C.abi3.so \\
-    && bash /tmp/dsv41_pcie_dma/build.sh /usr/local/lib/python3.12/dist-packages/vllm \\
-    && rm -rf /usr/local/lib/python3.12/dist-packages/vllm/build_pcie_dma /tmp/dsv41_pcie_dma /root/.cache/torch_extensions \\
-    && test -f /usr/local/lib/python3.12/dist-packages/vllm/_dsv41_pcie_dma_C.so
+    && test -f $VLLM_PKG_DIR/_dsv41_dense_mxfp8.so \\
+    && bash /tmp/dsv41_swa/build.sh $VLLM_PKG_DIR \\
+    && rm -rf $VLLM_PKG_DIR/build_swa /tmp/dsv41_swa /root/.cache/torch_extensions \\
+    && test -f $VLLM_PKG_DIR/_dsv41_swa_C.abi3.so \\
+    && bash /tmp/dsv41_r2/build.sh $VLLM_PKG_DIR \\
+    && rm -rf $VLLM_PKG_DIR/build_r2 /tmp/dsv41_r2 /root/.cache/torch_extensions \\
+    && test -f $VLLM_PKG_DIR/_dsv41_r2_C.abi3.so \\
+    && bash /tmp/dsv41_pcie_dma/build.sh $VLLM_PKG_DIR \\
+    && rm -rf $VLLM_PKG_DIR/build_pcie_dma /tmp/dsv41_pcie_dma /root/.cache/torch_extensions \\
+    && test -f $VLLM_PKG_DIR/_dsv41_pcie_dma_C.so
 CONTAINERFILE
 
 if [[ $WITH_LMCACHE == 1 ]]; then
@@ -283,13 +286,13 @@ RUN (python3 -c 'import torch, lmcache.cuda_ops, lmcache.lmcache_native, lmcache
 CONTAINERFILE
 fi
 
-cat >>"$WORKDIR/context/Containerfile" <<'CONTAINERFILE'
-COPY vllm/ /usr/local/lib/python3.12/dist-packages/vllm/
+cat >>"$WORKDIR/context/Containerfile" <<CONTAINERFILE
+COPY vllm/ $VLLM_PKG_DIR/
 COPY dsv41_engram_cpu/ /tmp/dsv41_engram_cpu/
-RUN bash /tmp/dsv41_engram_cpu/build.sh /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v41/common \
-    && rm -rf /tmp/dsv41_engram_cpu \
-    && test -f /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v41/common/_dsv41_engram_cpu.so \
-    && python3 -m compileall -f -q /usr/local/lib/python3.12/dist-packages/vllm
+RUN bash /tmp/dsv41_engram_cpu/build.sh $VLLM_PKG_DIR/models/deepseek_v41/common \\
+    && rm -rf /tmp/dsv41_engram_cpu \\
+    && test -f $VLLM_PKG_DIR/models/deepseek_v41/common/_dsv41_engram_cpu.so \\
+    && python3 -m compileall -f -q $VLLM_PKG_DIR
 CONTAINERFILE
 
 if [[ $WITH_LMCACHE == 1 ]]; then
