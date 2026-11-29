@@ -5807,6 +5807,7 @@ class DirectInt8ReduceScatterPostCollapse:
                 layer_input + Int64(g_row) * (hidden * 2) + col1,
                 pack([col_v1[e] * inv_rms * w1[e] for e in range(8)]),
             )
+            cute.arch.barrier()
             if tid == 0:
                 store_u32(gen_addr, Uint32((gen + 1) % LAMPORT_GENERATIONS))
             row += ctas
@@ -6195,6 +6196,7 @@ class DirectInt8ReduceScatterPostCollapseEP6:
                 layer_input + Int64(g_row) * (hidden * 2) + col1,
                 pack([col_v1[e] * inv_rms * w1[e] for e in range(8)]),
             )
+            cute.arch.barrier()
             if tid == 0:
                 store_u32(gen_addr, Uint32((gen + 1) % LAMPORT_GENERATIONS))
             row += ctas
@@ -7261,7 +7263,7 @@ class AmpereRowReduceScatter:
         add_in: torch.Tensor | None = None,
         topk_ids_all: torch.Tensor | None = None,
         placement_mode: int = 0,
-    ) -> None:
+    ) -> bool:
         rows = out.shape[0]
         if self.ring_kernel is not None and rows > self.ring_min_rows:
             assert self.ring_gens is not None
@@ -7275,6 +7277,7 @@ class AmpereRowReduceScatter:
                 Int32(min(rows, self.ctas)),
                 current_cu_stream(),
             )
+            return False
         elif self.direct_active_kernel is not None and (
             self.direct_kernel is None or add_in is not None or topk_ids_all is not None
         ):
@@ -7309,6 +7312,7 @@ class AmpereRowReduceScatter:
                 Int32(min(rows, self.ctas)),
                 current_cu_stream(),
             )
+            return add_in is not None
         else:
             self.direct_kernel(
                 Int64(x.data_ptr()),
@@ -7320,6 +7324,7 @@ class AmpereRowReduceScatter:
                 Int32(min(rows, self.ctas)),
                 current_cu_stream(),
             )
+            return False
 
 
 class DirectAllToAllRows:
@@ -8856,8 +8861,19 @@ def try_ep_all_gather_meta(
     return try_ep_all_gather_packed_meta(*pm)
 
 
-def try_ep_reduce_scatter(x: torch.Tensor) -> torch.Tensor | None:
-    """Fast uniform-size EP ReduceScatter for MoE combine."""
+def try_ep_reduce_scatter(
+    x: torch.Tensor,
+    *,
+    allow_fused_epilogue: bool = True,
+) -> torch.Tensor | None:
+    """Fast uniform-size EP ReduceScatter for MoE combine.
+
+    Set ``allow_fused_epilogue=False`` when the caller will copy or slice the
+    returned buffer into another tensor (e.g. ``padded_uniform`` idle ranks),
+    since fused ``add_in`` / ``post_collapse`` markers are keyed by the
+    returned tensor's ``data_ptr()`` and fused ``post_collapse`` skips writing
+    ``out``.
+    """
     if x.dim() != 2 or x.dtype != torch.bfloat16 or not x.is_cuda:
         return None
     if (
@@ -8892,7 +8908,11 @@ def try_ep_reduce_scatter(x: torch.Tensor) -> torch.Tensor | None:
             if packed_bytes <= _EP_RING_CG.max_chunk_bytes:
                 xc = x.contiguous()
                 out = xc.new_empty((rows, xc.shape[1]))
-                add_t = _pop_valid_ep_combine_add(xc.device, rows, xc.shape[1])
+                add_t = (
+                    _pop_valid_ep_combine_add(xc.device, rows, xc.shape[1])
+                    if allow_fused_epilogue
+                    else None
+                )
                 _pop_valid_ep_topk_ids(xc.device, xc.shape[0])
                 q_scratch = _get_dma_q_scratch(
                     xc.device, packed_bytes + 64, "ep_rs_cg"
@@ -8914,11 +8934,16 @@ def try_ep_reduce_scatter(x: torch.Tensor) -> torch.Tensor | None:
             xc = x.contiguous()
             out = xc.new_empty((rows, xc.shape[1]))
             if _EP_RS_TWOTIER_INT8.supports(xc, out):
-                add_t = _pop_valid_ep_combine_add(xc.device, rows, xc.shape[1])
+                add_t = (
+                    _pop_valid_ep_combine_add(xc.device, rows, xc.shape[1])
+                    if allow_fused_epilogue
+                    else None
+                )
                 tid_t = _pop_valid_ep_topk_ids(xc.device, xc.shape[0])
                 pc = (
                     _pop_pending_ep_post_collapse(xc.device)
-                    if os.environ.get("VLLM_DSV41_EP_3P_FUSED_PC", "0") == "1"
+                    if allow_fused_epilogue
+                    and os.environ.get("VLLM_DSV41_EP_3P_FUSED_PC", "0") == "1"
                     else None
                 )
                 if pc is not None and add_t is not None:
@@ -8971,11 +8996,17 @@ def try_ep_reduce_scatter(x: torch.Tensor) -> torch.Tensor | None:
             xc = x.contiguous()
             out = xc.new_empty((rows, xc.shape[1]))
             if _EP_RS_DIRECT_INT8.supports(xc, out):
-                add_t = _pop_valid_ep_combine_add(xc.device, rows, xc.shape[1])
+                add_t = (
+                    _pop_valid_ep_combine_add(xc.device, rows, xc.shape[1])
+                    if allow_fused_epilogue
+                    else None
+                )
                 tid_t = _pop_valid_ep_topk_ids(xc.device, xc.shape[0])
                 pc = (
                     _pop_pending_ep_post_collapse(xc.device)
-                    if os.environ.get("VLLM_DSV41_EP_DIRECT_INT8_FUSED_PC", "1") == "1"
+                    if allow_fused_epilogue
+                    and os.environ.get("VLLM_DSV41_EP_DIRECT_INT8_FUSED_PC", "1")
+                    == "1"
                     else None
                 )
                 if pc is not None and add_t is not None:
@@ -9028,7 +9059,11 @@ def try_ep_reduce_scatter(x: torch.Tensor) -> torch.Tensor | None:
         xc = x.contiguous()
         out = xc.new_empty((rows, xc.shape[1]))
         if _EP_RS_INT8.supports(xc, out):
-            add_t = _pop_valid_ep_combine_add(xc.device, rows, xc.shape[1])
+            add_t = (
+                _pop_valid_ep_combine_add(xc.device, rows, xc.shape[1])
+                if allow_fused_epilogue
+                else None
+            )
             _EP_RS_INT8(xc, out, add_in=add_t)
             if add_t is not None:
                 from vllm.model_executor.layers.fused_moe import (
@@ -9042,9 +9077,17 @@ def try_ep_reduce_scatter(x: torch.Tensor) -> torch.Tensor | None:
         xc = x.contiguous()
         out = xc.new_empty((rows, xc.shape[1]))
         if _EP_RS_BF16.supports(xc, out):
-            add_t = _pop_valid_ep_combine_add(xc.device, rows, xc.shape[1])
+            add_t = (
+                _pop_valid_ep_combine_add(xc.device, rows, xc.shape[1])
+                if allow_fused_epilogue
+                else None
+            )
             tid_t = _pop_valid_ep_topk_ids(xc.device, xc.shape[0])
-            pc = _pop_pending_ep_post_collapse(xc.device)
+            pc = (
+                _pop_pending_ep_post_collapse(xc.device)
+                if allow_fused_epilogue
+                else None
+            )
             if pc is not None and add_t is not None:
                 res, pmix, rmix, premix, nw, neps, mhc_s = pc
                 pmix_c = pmix.reshape(rows, HC).contiguous()
@@ -9072,14 +9115,14 @@ def try_ep_reduce_scatter(x: torch.Tensor) -> torch.Tensor | None:
                     _dsv4_dec.mark_fused_shared(out, add_t)
                     _mark_fused_ep_post_collapse(out, res_out, linp)
                     return out
-            _EP_RS_BF16(
+            fused_add = _EP_RS_BF16(
                 xc,
                 out,
                 add_in=add_t,
                 topk_ids_all=tid_t,
                 placement_mode=_EP_RS_PLACEMENT_MODE,
             )
-            if add_t is not None:
+            if fused_add and add_t is not None:
                 from vllm.model_executor.layers.fused_moe import (
                     dsv4_mxfp4_decode as _dsv4_dec,
                 )
@@ -9301,14 +9344,14 @@ def try_ep_reduce_scatter_into(x: torch.Tensor, out: torch.Tensor) -> bool:
                     _dsv4_dec.mark_fused_shared(out, add_t)
                     _mark_fused_ep_post_collapse(out, res_out, linp)
                     return True
-            _EP_RS_BF16(
+            fused_add = _EP_RS_BF16(
                 xc,
                 out,
                 add_in=add_t,
                 topk_ids_all=tid_t,
                 placement_mode=_EP_RS_PLACEMENT_MODE,
             )
-            if add_t is not None:
+            if fused_add and add_t is not None:
                 from vllm.model_executor.layers.fused_moe import (
                     dsv4_mxfp4_decode as _dsv4_dec,
                 )

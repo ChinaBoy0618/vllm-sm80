@@ -826,16 +826,20 @@ class AgRsAll2AllManager(All2AllManagerBase):
                 try_ep_reduce_scatter,
             )
 
-            fast = try_ep_reduce_scatter(hidden_states)
+            local_s = sizes[dist_group.rank_in_group]
+            allow_fused = is_uniform or local_s == max_s
+            fast = try_ep_reduce_scatter(
+                hidden_states, allow_fused_epilogue=allow_fused
+            )
             if fast is not None:
-                if padded_uniform:
-                    return fast[: sizes[dist_group.rank_in_group]].contiguous()
+                if padded_uniform and local_s < max_s:
+                    return fast[:local_s].contiguous()
                 return fast
             if padded_uniform:
                 out = dist_group.reduce_scatterv(
                     hidden_states, dim=0, sizes=[max_s] * world
                 )
-                return out[: sizes[dist_group.rank_in_group]].contiguous()
+                return out[:local_s].contiguous()
         hidden_states = dist_group.reduce_scatterv(hidden_states, dim=0, sizes=sizes)
         return hidden_states
 
@@ -886,7 +890,15 @@ class AgRsAll2AllManager(All2AllManagerBase):
                 return output
             if padded_uniform:
                 local_s = sizes[dist_group.rank_in_group]
-                fast = try_ep_reduce_scatter(hidden_states)
+                if (
+                    local_s == max_s
+                    and output.shape[0] == max_s
+                    and try_ep_reduce_scatter_into(hidden_states, output)
+                ):
+                    return output
+                fast = try_ep_reduce_scatter(
+                    hidden_states, allow_fused_epilogue=False
+                )
                 if fast is not None:
                     output.copy_(fast[:local_s])
                     return output
