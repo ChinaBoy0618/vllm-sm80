@@ -116,6 +116,12 @@ def init_ampere_all_gather(vllm_config: VllmConfig) -> None:
 
     group = get_tp_group()
     topo = ampere_peer_topology() or "pcie"
+    # On cross-RC PCIe topologies (e.g., AMD EPYC Rome NODE), All-to-All
+    # AmpereAllGather for 8 KB/row decode top-k indices triggers NBIO
+    # posted-write credit starvation under long-context concurrency; fall back
+    # to NCCL Ring (matching columns.py).
+    if topo == "pcie_node":
+        return
     row_bytes = vllm_config.model_config.hf_config.index_topk * 4
     max_cg_rows = max(
         MAX_ROWS,
