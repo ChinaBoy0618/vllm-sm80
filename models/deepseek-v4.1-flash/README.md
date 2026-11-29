@@ -98,11 +98,42 @@ inspects the model `config.json` and launch parallelism at startup:
 Moving the same container image between Pure TP4 / TEP4 / PP6 or PCIe / NVLink SM80 hosts requires
 **zero `.py` changes**.
 
+### Host BIOS & PCIe P2P Tuning (Important for Cross-RC `NODE` / Dual-Socket `SYS`)
+
+PCIe P2P latency and bandwidth across CPU Root Complexes (`NODE`/`PHB`) or dual-socket interconnects
+(`SYS` / xGMI / UPI) are highly sensitive to motherboard BIOS defaults. Before attributing slow
+cross-RC / cross-socket P2P to software, verify the host platform first:
+
+- **AMD EPYC Data Fabric / xGMI Power Saving (Critical on `NODE` & `SYS`)**:
+  - `DF Cstates` = **Disabled**
+  - `APBDIS` = **1** with `Fixed SOC Pstate` = **P0** (prevents Data Fabric / SDP clock downscaling
+    that causes 2×–3× latency cliffs during bursty P2P collectives)
+  - On dual-socket `SYS` deployments: `xGMI Link Width Control` = **Full Width** and
+    `Force xGMI Link Max Speed` = **Max (e.g. 18 Gbps)** (on dual-socket EPYC Milan this restores
+    cross-socket hardware P2P to `~4–5 µs`, `20 GB/s` unidirectional / `40 GB/s` bidirectional)
+  - `Global C-state Control` = **Disabled** + Linux `cpupower frequency-set -g performance`
+    (eliminates 2–3 ms `c=1` CPU wake-up / scheduler jitter)
+- **PCIe P2P / ACS / IOMMU**:
+  - `Above 4G Decoding` = **Enabled**, `Re-Size BAR Support` = **Enabled**
+  - `ACS` = **Disabled** in BIOS (or kernel `pci=disable_acs_redir=...` on PCIe switch ports)
+  - `IOMMU` = **Disabled** or Linux kernel parameter `iommu=pt`
+  - `PCIe Ten Bit Tag Support` = **Enabled** (when exposed by BIOS/AGESA, expands in-flight PCIe
+    request tags across NBIO root complexes)
 - **Host PCIe Relaxed Ordering (`NVreg_EnablePCIERelaxedOrderingMode`)**: keep the default `0` on
   single-switch `PIX` hosts (where P2P already saturates PCIe Gen4 x16; enabling `1` trades
   `+1.8–2.7%` cold prefill throughput for `~0.07–0.89 ms/step` decode sync latency regression
   across 86 per-step barriers). On `PHB` / `NODE` / `SYS` topologies traversing the CPU Root
   Complex, `1` may yield larger P2P/DMA gains and is worth benchmarking locally.
+- **Cross-RC 4-GPU `pcie_node` Collectives (`VLLM_DSV41_AMPERE_PCIE_COLLECTIVES=1`)**:
+  - Automatically uses contention-free 2-hop `RecDouble` (`M <= 2`) + 6-hop `Ring` (`M >= 3`)
+    Lamport AllReduce (avoiding All-to-All NBIO posted-write credit starvation on switchless
+    `NODE`/`PHB` hosts).
+  - `VLLM_DSV41_AMPERE_COLUMN_GATHER_MAX_ROW_BYTES`: optional per-row byte cap above which
+    `AmpereAllGather` (`columns.py` / `indexer.py`) falls back to NCCL Ring. Defaults to `64` on
+    `pcie_node` + AMD Family 23 (EPYC Rome), and uncapped (`0`) on EPYC Milan/Genoa (Family 25+)
+    and Intel. Because NBIO behavior can vary across motherboards/AGESA/BIOS settings, override
+    explicitly (`0` = always CuTe, `64` = NCCL fallback for large gathers) when benchmarking your
+    hardware.
 
 ### Quickstart (Prebuilt GHCR Images)
 
