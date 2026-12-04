@@ -135,6 +135,10 @@ KSPLIT_NOBAR_M24 = {
 }
 KSPLIT_NOBAR_M32 = {
     (5120, 1792): 40,   # qkv_a: 14.72us vs 18.65us (-3.93us!)
+    (2048, 5120): 49,   # wo_b (TP=4, 8W S=1 lock-free): -0.217ms/step ABAB verified
+    (1280, 8192): 41,   # wq_b (TP=4, 4W S=1 lock-free): -0.117ms/step ABAB verified
+    (1280, 12288): 48,  # wq_b+idx (TP=4, 4W TP2 S=1 split lock-free)
+    (576, 5120): 46,    # shared_w2 (TP=4, 4W S=1 lock-free): -0.227ms/step ABAB verified
     (4096, 5120): 49,   # wo_b (8W S=1): 22.98us vs 26.21us (-3.24us!)
     (1280, 16384): 44,  # wq_b (4W ST4 S=1): 28.4us vs 29.2us c46
     (1280, 20480): 48,  # wq_b+idx (4W TP2 S=1 split): 28.2us vs 37.4us (-9.2us!)
@@ -145,18 +149,43 @@ KSPLIT_NOBAR_M32 = {
 }
 KSPLIT_NOBAR_M48 = {
     (5120, 1792): 60,   # qkv_a: 17.02us vs 19.77us (-2.76us!)
+    (2048, 5120): 64,   # wo_b (TP=4, 8W S=1 lock-free): -0.193ms/step ABAB verified
+    (1280, 8192): 66,   # wq_b (TP=4, 4W S=1 lock-free): -0.121ms/step ABAB verified
+    (1280, 12288): 62,  # wq_b+idx (TP=4, 4W TP2 S=1 split lock-free)
+    (576, 5120): 61,    # shared_w2 (TP=4, 4W S=1 lock-free): -0.234ms/step ABAB verified
     (4096, 5120): 64,   # wo_b (8W S=1): 29.14us vs 31.24us (-2.10us!)
     (1280, 16384): 61,  # wq_b (4W S=1): 28.96us vs 37.25us (-8.29us!)
     (2304, 5120): 64,   # shared_w2 (8W S=1 lock-free): 18.89us vs 23.88us (-4.98us!)
 }
 KSPLIT_NOBAR_M64 = {
     (5120, 1792): 80,   # qkv_a: 20.55us vs 20.66us (1 kernel)
+    (2048, 5120): 84,   # wo_b (TP=4, 8W S=1 lock-free): -0.205ms/step ABAB verified
+    (1280, 8192): 86,   # wq_b (TP=4, 4W S=1 lock-free): -0.092ms/step ABAB verified
+    (1280, 12288): 82,  # wq_b+idx (TP=4, 4W TP2 S=1 split lock-free)
+    (576, 5120): 86,    # shared_w2 (TP=4, 4W S=1 lock-free): -0.198ms/step ABAB verified
     (4096, 5120): 84,   # wo_b (8W S=1): 32.46us vs 36.58us (-4.13us!)
     (1280, 16384): 81,  # wq_b (4W S=1): 37.74us vs 38.63us (-0.89us!)
     (2304, 5120): 84,   # shared_w2 (8W S=1 lock-free): 20.45us vs 25.03us (-4.58us!)
     (5120, 1536): 87,   # DSpark ctx (S=5): 20.17us
     (1152, 5120): 81,   # DSpark w2 (S=1): 12.42us vs 16.74us (-4.33us!)
 }
+# Multi-M-chunk lock-free S=1 ksplit_nobarrier (M=65..128, zero splitk_reduce,
+# verified strict ABAB on 124-SM GA100: -0.69ms@M=96, -0.78ms@M=128).
+# M=192 intentionally uses splitk_wide (KSPLIT_NOBAR_M192 regressed E2E c=32).
+KSPLIT_NOBAR_M96 = {
+    (5120, 1792): 39,   # qkv_a (4x24, 8W S=1): 24.02 vs 29.43us (-0.216ms/step)
+    (2048, 5120): 41,   # wo_b (3x32, 4W S=1): 24.06 vs 29.84us (-0.231ms/step)
+    (1280, 8192): 41,   # wq_b (3x32, 4W S=1): 29.33 vs 32.07us (-0.088ms/step)
+    (1280, 12288): 62,  # wq_b+idx (2x48, 4W TP2 S=1 split): 35.63 vs 39.39us (-0.030ms/step)
+    (576, 5120): 41,    # shared_w2 (3x32, 4W S=1): 13.73 vs 16.77us (-0.122ms/step)
+}
+KSPLIT_NOBAR_M128 = {
+    (5120, 1792): 49,   # qkv_a (4x32, 8W S=1): 27.76 vs 36.08us (-0.333ms/step)
+    (2048, 5120): 61,   # wo_b (3x48, 4W S=1): 29.32 vs 33.18us (-0.154ms/step)
+    (1280, 8192): 86,   # wq_b (2x64, 4W S=1): 35.84 vs 41.32us (-0.175ms/step)
+    (576, 5120): 66,    # shared_w2 (3x48, 4W S=1): 15.58 vs 18.59us (-0.120ms/step)
+}
+_MCH_SUPPORTED: bool | None = None
 MAX_WARPS = 128 * 2 * 4
 _SM_COUNTS: dict[int, int] = {}
 
@@ -309,6 +338,32 @@ def scratch(device: torch.device):
     return _alloc_scratch_on_stream(device, stream)
 
 
+def _probe_mch(device: torch.device) -> bool:
+    """One-time load-time probe for S=1 multi-M-chunk ksplit_nobarrier support."""
+    global _MCH_SUPPORTED
+    if _MCH_SUPPORTED is not None:
+        return _MCH_SUPPORTED
+    if os.environ.get("VLLM_DSV41_DENSE_KSPLIT_NOBAR_MCH", "1") != "1":
+        _MCH_SUPPORTED = False
+        return False
+    try:
+        ops = _ops()
+        if not hasattr(ops, "ksplit_nobarrier"):
+            _MCH_SUPPORTED = False
+            return False
+        # cfg=1 is TB=1 (TOK=8), S=1: M=9 succeeds iff MCH is compiled in.
+        x = torch.zeros((9, 64), dtype=torch.bfloat16, device=device)
+        w = torch.zeros((4, 256), dtype=torch.int32, device=device)
+        s = torch.full((2, 64), 127, dtype=torch.uint8, device=device)
+        o = torch.zeros((9, 64), dtype=torch.bfloat16, device=device)
+        p = torch.zeros((64,), dtype=torch.float32, device=device)
+        ops.ksplit_nobarrier(x, w, s, o, p, 1)
+        _MCH_SUPPORTED = True
+    except Exception:
+        _MCH_SUPPORTED = False
+    return _MCH_SUPPORTED
+
+
 def select(M: int, K: int, N: int, sm_count: int = 0):
     """-> ("ksplit_nobar"|"streamk"|"splitk"|"splitk_wide", cfg, arg) or None (use Marlin)."""
     if not any(lo <= M <= hi for lo, hi in _T.RANGES.get((K, N), ())):
@@ -330,17 +385,24 @@ def select(M: int, K: int, N: int, sm_count: int = 0):
                 ctas = sm_count
             return ("streamk", cfg, ctas)
         return None
-    if M <= 64 and os.environ.get("VLLM_DSV41_DENSE_KSPLIT_NOBAR", "0") == "1":
-        if M <= 16:
-            kn = KSPLIT_NOBAR_M16.get((K, N))
-        elif M <= 24:
-            kn = KSPLIT_NOBAR_M24.get((K, N))
-        elif M <= 32:
-            kn = KSPLIT_NOBAR_M32.get((K, N))
-        elif M <= 48:
-            kn = KSPLIT_NOBAR_M48.get((K, N))
-        else:
-            kn = KSPLIT_NOBAR_M64.get((K, N))
+    if os.environ.get("VLLM_DSV41_DENSE_KSPLIT_NOBAR", "0") == "1":
+        kn = None
+        if M <= 64:
+            if M <= 16:
+                kn = KSPLIT_NOBAR_M16.get((K, N))
+            elif M <= 24:
+                kn = KSPLIT_NOBAR_M24.get((K, N))
+            elif M <= 32:
+                kn = KSPLIT_NOBAR_M32.get((K, N))
+            elif M <= 48:
+                kn = KSPLIT_NOBAR_M48.get((K, N))
+            else:
+                kn = KSPLIT_NOBAR_M64.get((K, N))
+        elif M <= 128 and _MCH_SUPPORTED:
+            if M <= 96:
+                kn = KSPLIT_NOBAR_M96.get((K, N))
+            else:
+                kn = KSPLIT_NOBAR_M128.get((K, N))
         if kn is not None and _ksplit_nobar_fits(kn, N, sm_count):
             return ("ksplit_nobar", kn, 0)
     tab, kind = (_T.SPLITK_TIERS, "splitk") if M <= 64 else (_T.SPLITK_WIDE_TIERS, "splitk_wide")
@@ -365,6 +427,7 @@ def prepare(layer) -> None:
     layer._dense_mxfp8_ok = enabled() and (K, N) in _T.RANGES and layer_ok(layer.weight_scale)
     if layer._dense_mxfp8_ok:
         dev = layer.weight.device
+        _probe_mch(dev)
         cur = torch.cuda.current_stream(dev)
         _alloc_scratch_on_stream(dev, cur)
         if dev.index not in _CAPTURE_ROOT_SCRATCH:
@@ -439,7 +502,7 @@ def try_apply_swiglu(x: torch.Tensor, layer, limit: float = 0.0) -> torch.Tensor
     M = x2.size(0)
     if (
         M < 1
-        or M > 384
+        or M > 576
         or x2.dtype != torch.bfloat16
         or x2.stride(1) != 1
         or x2.stride(0) % 8

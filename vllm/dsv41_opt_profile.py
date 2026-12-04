@@ -200,9 +200,12 @@ PROFILES["tep4_fused"] = {
 PROFILES["tp4_fused"] = {
     **PROFILES["tep4_fused"],
     "VLLM_DSV41_COST_MS_FUSED": "tp4",
+    "VLLM_DSV41_ALLOW_K0": "1",
     "VLLM_DSV41_DEFER_FINALIZE_MIN_TOKENS": "1",
     "VLLM_DSV41_FUSED_W2_AR": "0",
     "VLLM_DSPARK_DRAFT_HEAD_FP8": "1",
+    "VLLM_DSV41_AMPERE_AR_MAX_ROWS": "576",
+    "VLLM_DSV4_MXFP4_DECODE_MAX_TOKENS": "576",
 }
 
 # PD Decode-only 4x SM80 TP4 profile: inherits full decode/DSpark fusions from
@@ -287,8 +290,6 @@ PROFILES["tp2_dp3_ep6"] = {
     "VLLM_DSV41_PRE_AG_QKV_A": "0",
     "VLLM_DSV41_EP_OVERLAP_ROUTER": "1",
     "VLLM_DSV41_EP_OVERLAP_ROUTER_MIN_ROWS": "16",
-    "VLLM_DSV41_TP2_AR_INT8": "1",
-    "VLLM_DSV41_TP2_AR_INT8_MIN_ROWS": "64",
     "VLLM_DSV41_AMPERE_AR_MAX_ROWS": "384",
     "VLLM_DSV41_EP_DMA_RS_INT8": "1",
     "VLLM_DSV41_EP_DMA_BIDIR": "0",

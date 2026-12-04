@@ -557,8 +557,10 @@ def _is_graph_capture_active() -> bool:
         return True
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 
-    capture = BreakableCUDAGraphCapture.current()
-    return bool(capture is not None and capture._capturing)
+    # Treat the entire BreakableCUDAGraphCapture scope (including eager breaks)
+    # as capture-active so CPU background prefetch threads are never launched
+    # right before the next segment re-enters global CUDA graph capture.
+    return BreakableCUDAGraphCapture.current() is not None
 
 
 def _parse_cpulist(cpulist: str) -> set[int]:
@@ -3463,8 +3465,13 @@ class Engram(nn.Module):
             )
             return
         # Big lookups stall persistent main-stream kernels anyway: run them inline.
+        # Also run inline during BreakableCUDAGraph capture eager-breaks so no
+        # side-stream ops stay in flight when the next segment begins capture.
         _, inline_min_tokens = _engram_lookup_thresholds(hash_ids.device)
-        if inline_min_tokens is not None and num_tokens >= inline_min_tokens:
+        if (
+            (inline_min_tokens is not None and num_tokens >= inline_min_tokens)
+            or (_is_graph_capture_active() and not torch.cuda.is_current_stream_capturing())
+        ):
             self.embed_tokens.lookup(hash_ids, rows)
         else:
             stream = self._prefetch_stream

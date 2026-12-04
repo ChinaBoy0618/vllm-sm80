@@ -174,9 +174,11 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        decode_max_tokens_override: int | None = None,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
+        self.decode_max_tokens_override = decode_max_tokens_override
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.compilation_config = vllm_config.compilation_config
@@ -345,7 +347,9 @@ class CudaGraphManager:
             decode_shapes = decode_cudagraph_capture_shapes(
                 decode_sizes,
                 self.decode_max_reqs,
-                decode_cudagraph_capture_max_tokens(compilation_config),
+                getattr(self, "decode_max_tokens_override", None)
+                if getattr(self, "decode_max_tokens_override", None) is not None
+                else decode_cudagraph_capture_max_tokens(compilation_config),
             )
             for (n, q), num_active_loras in product(
                 decode_shapes, self.lora_capture_cases

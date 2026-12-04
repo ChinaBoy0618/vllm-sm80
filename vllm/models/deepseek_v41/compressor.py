@@ -250,15 +250,35 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
 
         assert self.dtype == torch.float32
         # Drafts + bonus token + the previous row, as a power of two >= 8.
-        rows_per_step = get_current_vllm_config().num_speculative_tokens + 2
+        vllm_config = get_current_vllm_config()
+        rows_per_step = vllm_config.num_speculative_tokens + 2
         self.block_size = max(8, 1 << (rows_per_step - 1).bit_length())
+        self._static_offload_ring = False
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_offload import (
+            host_kv_offload_enabled,
+        )
+
+        if host_kv_offload_enabled():
+            # Allocate outside HMA pool so 32 KiB compressor pages do not
+            # widen 22.5 KiB Indexer K blocks by 35.4% (~3 MiB total @ c=32).
+            max_reqs = vllm_config.scheduler_config.max_num_seqs
+            self.kv_cache = torch.zeros(
+                (max_reqs + 1, self.block_size, self.state_dim),
+                dtype=self.dtype,
+                device=current_platform.device_type,
+            )
+            self._static_offload_ring = True
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]
         self.kv_cache = kv_cache.squeeze(1)
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+    def get_kv_cache_config(
+        self, vllm_config: VllmConfig
+    ) -> KVCacheLayerConfig | None:
         del vllm_config
+        if self._static_offload_ring:
+            return None
         spec = AttentionSpec(
             block_size=self.block_size,
             num_kv_heads=1,
@@ -373,9 +393,49 @@ class DeepseekCompressor(nn.Module):
         prev_rows = prev_row_indices = ring_write_slots = None
         if self.state_cache is None:
             state_cache = query_start_loc = token_to_req_indices = None
-            slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
+            meta_key = (
+                self.k_cache_prefix
+                if self.k_cache_prefix in attn_metadata
+                else f"{self.k_cache_prefix}.indexer.k_cache"
+            )
+            slot_mapping = cast(Any, attn_metadata[meta_key]).slot_mapping
             if self.pcp_size > 1:
                 slot_mapping = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
+        elif self.state_cache.prefix not in attn_metadata:
+            # Static ring outside HMA pool (host KV offload enabled).
+            from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_offload import (
+                get_host_kv_offload_manager,
+            )
+
+            mgr = get_host_kv_offload_manager()
+            assert mgr is not None
+            swa_meta = cast(Any, attn_metadata[f"{self.k_cache_prefix}.swa_cache"])
+            state_cache = self.state_cache.kv_cache
+            query_start_loc = swa_meta.query_start_loc
+            token_to_req_indices = swa_meta.token_to_req_indices
+            swa_slot_mapping = swa_meta.slot_mapping
+            # Reuse identical static ring slots across L2/L8/L14 (eliminates
+            # 2 redundant Triton launches per decode step inside CUDA Graph).
+            fc = get_forward_context()
+            ring_cache = getattr(fc, "_dsv41_comp_ring_cache", None)
+            if ring_cache is None:
+                ring_cache = {}
+                fc._dsv41_comp_ring_cache = ring_cache
+            ring_key = (
+                token_to_req_indices.data_ptr(),
+                positions.data_ptr(),
+                swa_slot_mapping.data_ptr(),
+                self.state_cache.block_size,
+            )
+            slot_mapping = ring_cache.get(ring_key)
+            if slot_mapping is None:
+                slot_mapping = mgr.compute_compressor_static_ring_slots(
+                    token_to_req_indices,
+                    positions,
+                    swa_slot_mapping,
+                    self.state_cache.block_size,
+                )
+                ring_cache[ring_key] = slot_mapping
         else:
             state_metadata = cast(
                 CompressorMetadata, attn_metadata[self.state_cache.prefix]
@@ -393,7 +453,11 @@ class DeepseekCompressor(nn.Module):
                 ring_write_slots = state_metadata.ring_write_slots
 
         kv_cache = kv_slot_mapping = cos_sin_cache = None
-        if rotary_emb is not None and self.pcp_size == 1:
+        if (
+            rotary_emb is not None
+            and self.pcp_size == 1
+            and self.k_cache_prefix in attn_metadata
+        ):
             main_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
             main_slots = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
             if main_cache.dtype == torch.uint8 and main_cache.shape[-1] == 584:

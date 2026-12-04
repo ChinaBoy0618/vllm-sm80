@@ -111,6 +111,30 @@ class AmpereCompressor(DeepseekCompressor):
             return
         attn_metadata = get_forward_context().attn_metadata
         assert isinstance(attn_metadata, dict)
+        from .host_kv_offload import get_host_kv_offload_manager
+
+        mgr = get_host_kv_offload_manager()
+        if mgr is not None and self.k_cache_prefix not in attn_metadata:
+            idx_meta = cast(
+                Any, attn_metadata[f"{self.k_cache_prefix}.indexer.k_cache"]
+            )
+            swa_meta = cast(Any, attn_metadata[f"{self.k_cache_prefix}.swa_cache"])
+            src_layer = self._static_forward_context[self.k_cache_prefix]
+            mgr.publish_compressed_records(
+                layer_id=src_layer.layer_id,
+                latent=latent,
+                positions=positions,
+                host_slot_mapping=idx_meta.slot_mapping,
+                cos_sin_cache=rope_table_f32(rotary_emb),
+                token_to_req_indices=swa_meta.token_to_req_indices,
+                is_prefill=(swa_meta.num_prefill_tokens > 0),
+                num_decode_tokens=swa_meta.num_decode_tokens,
+                num_decodes=idx_meta.num_decodes,
+                num_prefills=idx_meta.num_prefills,
+                seq_lens=idx_meta.seq_lens,
+                block_table=idx_meta.block_table,
+            )
+            return
         slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
         kv_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
         store_compressed_records(
@@ -390,9 +414,20 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
         swa_metadata = cast(
             "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
         )
+        from .host_kv_offload import get_host_kv_offload_manager
+
+        offload_mgr = get_host_kv_offload_manager()
+        use_offload = (
+            offload_mgr is not None
+            and self.compressed_cache_prefix is not None
+            and self.compressed_cache_prefix not in attn_metadata
+        )
         compressed_metadata = (
             cast(
-                DeepseekV4FlashMLAMetadata, attn_metadata[self.compressed_cache_prefix]
+                Any,
+                attn_metadata[f"{self.compressed_cache_prefix}.indexer.k_cache"]
+                if use_offload
+                else attn_metadata[self.compressed_cache_prefix],
             )
             if self.compressed_cache_prefix is not None
             else None
@@ -410,6 +445,7 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
                     num_decode,
                     swa_metadata.decode_swa_indices.view(num_decode, -1),
                     swa_metadata.decode_swa_lens,
+                    True,  # is_decode
                 )
             )
         if num_prefill > 0:
@@ -421,9 +457,10 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
                     num_prefill,
                     swa_metadata.prefill_swa_indices.view(num_prefill, -1),
                     swa_metadata.prefill_swa_lens,
+                    False,  # is_decode
                 )
             )
-        for start, count, swa_indices, swa_lens in segments:
+        for start, count, swa_indices, swa_lens, is_decode_seg in segments:
             rows = slice(start, start + count)
             compressed_cache = compressed_indices = compressed_lens = None
             if compressed_metadata is not None:
@@ -433,7 +470,11 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
                 reuse_topk = (
                     os.environ.get("VLLM_DSV41_TOPK_RAGGED_REUSE", "1") == "1"
                 )
-                blk_size = compressed_metadata.block_size // self.compress_ratio
+                blk_size = (
+                    offload_mgr.layers[self.kv_source_layer_id].spec.states_per_block
+                    if use_offload and offload_mgr is not None and self.kv_source_layer_id is not None
+                    else compressed_metadata.block_size // self.compress_ratio
+                )
                 topk_cache: dict | None = None
                 cache_key = None
                 if reuse_topk:
@@ -450,27 +491,80 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
                         compressed_metadata.block_table.data_ptr(),
                         blk_size,
                         swa_metadata.is_valid_token.data_ptr(),
+                        self.kv_source_layer_id if use_offload else -1,
                     )
-                cached_pair = (
+                cached_entry = (
                     topk_cache.get(cache_key)
                     if topk_cache is not None and cache_key is not None
                     else None
                 )
-                if cached_pair is not None:
-                    compressed_indices, compressed_lens = cached_pair
-                else:
-                    compressed_indices, compressed_lens = (
-                        compute_global_topk_indices_and_lens(
+                if use_offload:
+                    assert offload_mgr is not None and self.kv_source_layer_id is not None
+                    if cached_entry is not None:
+                        compressed_cache, compressed_indices, compressed_lens = cached_entry
+                    elif is_decode_seg:
+                        compressed_cache, compressed_indices, compressed_lens = (
+                            offload_mgr.resolve_and_fetch_decode(
+                                self.kv_source_layer_id,
+                                self.topk_indices_buffer[rows],
+                                swa_metadata.token_to_req_indices[rows],
+                                compressed_metadata.block_table,
+                                num_valid_rows=count,
+                                num_reqs=getattr(compressed_metadata, "num_decodes", None),
+                            )
+                        )
+                        if topk_cache is not None and cache_key is not None:
+                            topk_cache[cache_key] = (
+                                compressed_cache,
+                                compressed_indices,
+                                compressed_lens,
+                            )
+                    else:
+                        prefill_bt = (
+                            offload_mgr.host_cmp_block_table_override
+                            if offload_mgr.host_cmp_block_table_override is not None
+                            else compressed_metadata.block_table
+                        )
+                        g_idx, g_lens = compute_global_topk_indices_and_lens(
                             self.topk_indices_buffer[rows],
                             swa_metadata.token_to_req_indices[rows],
-                            compressed_metadata.block_table,
+                            prefill_bt,
                             blk_size,
                             swa_metadata.is_valid_token[rows],
                         )
-                    )
-                    if topk_cache is not None and cache_key is not None:
-                        topk_cache[cache_key] = (compressed_indices, compressed_lens)
-                compressed_cache = self._compressed_kv_cache()
+                        compressed_cache, compressed_indices, compressed_lens = (
+                            offload_mgr.resolve_and_fetch_prefill(
+                                self.kv_source_layer_id,
+                                g_idx,
+                                g_lens,
+                                distributed=True,
+                            )
+                        )
+                        if topk_cache is not None and cache_key is not None:
+                            topk_cache[cache_key] = (
+                                compressed_cache,
+                                compressed_indices,
+                                compressed_lens,
+                            )
+                else:
+                    if cached_entry is not None:
+                        compressed_indices, compressed_lens = cached_entry
+                    else:
+                        compressed_indices, compressed_lens = (
+                            compute_global_topk_indices_and_lens(
+                                self.topk_indices_buffer[rows],
+                                swa_metadata.token_to_req_indices[rows],
+                                compressed_metadata.block_table,
+                                blk_size,
+                                swa_metadata.is_valid_token[rows],
+                            )
+                        )
+                        if topk_cache is not None and cache_key is not None:
+                            topk_cache[cache_key] = (
+                                compressed_indices,
+                                compressed_lens,
+                            )
+                    compressed_cache = self._compressed_kv_cache()
             sink = (
                 self._tp_attn_sink
                 if getattr(self, "_tp_sliced_ready", False)
@@ -526,9 +620,20 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
             )[rows]
             swa_lens = swa_metadata.decode_swa_lens[rows].contiguous()
 
+        from .host_kv_offload import get_host_kv_offload_manager
+
+        offload_mgr = get_host_kv_offload_manager()
+        use_offload = (
+            offload_mgr is not None
+            and self.compressed_cache_prefix is not None
+            and self.compressed_cache_prefix not in attn_metadata
+        )
         compressed_metadata = (
             cast(
-                DeepseekV4FlashMLAMetadata, attn_metadata[self.compressed_cache_prefix]
+                Any,
+                attn_metadata[f"{self.compressed_cache_prefix}.indexer.k_cache"]
+                if use_offload
+                else attn_metadata[self.compressed_cache_prefix],
             )
             if self.compressed_cache_prefix is not None
             else None
@@ -541,7 +646,11 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
             reuse_topk = (
                 os.environ.get("VLLM_DSV41_TOPK_RAGGED_REUSE", "1") == "1"
             )
-            blk_size = compressed_metadata.block_size // self.compress_ratio
+            blk_size = (
+                offload_mgr.layers[self.kv_source_layer_id].spec.states_per_block
+                if use_offload and offload_mgr is not None and self.kv_source_layer_id is not None
+                else compressed_metadata.block_size // self.compress_ratio
+            )
             topk_cache: dict | None = None
             cache_key = None
             if reuse_topk:
@@ -558,27 +667,63 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
                     compressed_metadata.block_table.data_ptr(),
                     blk_size,
                     swa_metadata.is_valid_token.data_ptr(),
+                    self.kv_source_layer_id if use_offload else -1,
                 )
-            cached_pair = (
+            cached_entry = (
                 topk_cache.get(cache_key)
                 if topk_cache is not None and cache_key is not None
                 else None
             )
-            if cached_pair is not None:
-                compressed_indices, compressed_lens = cached_pair
-            else:
-                compressed_indices, compressed_lens = (
-                    compute_global_topk_indices_and_lens(
+            if use_offload:
+                assert offload_mgr is not None and self.kv_source_layer_id is not None
+                if cached_entry is not None:
+                    compressed_cache, compressed_indices, compressed_lens = cached_entry
+                else:
+                    # Row-sharded prefill/decode: each rank owns disjoint rows
+                    # [r_lo, r_hi) -> distributed=False avoids collective mismatch
+                    # and naturally pulls only this rank's 1/4 slice over PCIe.
+                    prefill_bt = (
+                        offload_mgr.host_cmp_block_table_override
+                        if offload_mgr.host_cmp_block_table_override is not None
+                        else compressed_metadata.block_table
+                    )
+                    g_idx, g_lens = compute_global_topk_indices_and_lens(
                         self.topk_indices_buffer[rows],
                         swa_metadata.token_to_req_indices[rows],
-                        compressed_metadata.block_table,
+                        prefill_bt,
                         blk_size,
                         swa_metadata.is_valid_token[rows],
                     )
-                )
-                if topk_cache is not None and cache_key is not None:
-                    topk_cache[cache_key] = (compressed_indices, compressed_lens)
-            compressed_cache = self._compressed_kv_cache()
+                    compressed_cache, compressed_indices, compressed_lens = (
+                        offload_mgr.resolve_and_fetch_prefill(
+                            self.kv_source_layer_id,
+                            g_idx,
+                            g_lens,
+                            distributed=False,
+                        )
+                    )
+                    if topk_cache is not None and cache_key is not None:
+                        topk_cache[cache_key] = (
+                            compressed_cache,
+                            compressed_indices,
+                            compressed_lens,
+                        )
+            else:
+                if cached_entry is not None:
+                    compressed_indices, compressed_lens = cached_entry
+                else:
+                    compressed_indices, compressed_lens = (
+                        compute_global_topk_indices_and_lens(
+                            self.topk_indices_buffer[rows],
+                            swa_metadata.token_to_req_indices[rows],
+                            compressed_metadata.block_table,
+                            blk_size,
+                            swa_metadata.is_valid_token[rows],
+                        )
+                    )
+                    if topk_cache is not None and cache_key is not None:
+                        topk_cache[cache_key] = (compressed_indices, compressed_lens)
+                compressed_cache = self._compressed_kv_cache()
         sparse_mla(
             q_loc,
             self.swa_cache_layer.kv_cache,

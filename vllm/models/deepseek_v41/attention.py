@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 
 from vllm.config import (
     CacheConfig,
+    CUDAGraphMode,
     VllmConfig,
     get_current_vllm_config,
 )
@@ -712,6 +713,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     "in prefix caching instead."
                 )
                 swa_bounded_replay = False
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_offload import (
+            host_kv_offload_enabled,
+            register_source_layer_spec,
+        )
+
+        self._host_kv_offload = host_kv_offload_enabled()
+        if self._host_kv_offload and self.is_kv_source:
+            register_source_layer_spec(
+                self.layer_id, self.compress_ratio, cache_config.block_size
+            )
+
         self.swa_cache_layer = DeepseekV4SWACache(
             head_dim=self.head_dim,
             window_size=self.window_size,
@@ -724,8 +736,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             packed_page_alignment=self.kv_page_alignment,
             # FlashMLA reads the interleaved V4.1 records as rows of the whole
             # cache, so the packed block has to hold whole rows of both.
+            # When compressed KV is offloaded to Host RAM, only SWA alignment
+            # (528 B) is needed, avoiding 11.7% stride waste on Indexer K.
             packed_block_stride_alignment=(
-                math.lcm(self.swa_bytes_per_token, self.compressed_bytes_per_token)
+                (
+                    self.swa_bytes_per_token
+                    if self._host_kv_offload
+                    else math.lcm(
+                        self.swa_bytes_per_token, self.compressed_bytes_per_token
+                    )
+                )
                 if self.kv_mxfp8
                 else None
             ),
@@ -1226,7 +1246,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 precomputed_index_q=precomputed_index_q,
             )
 
-        if compressor is not None:
+        defer_insert_cache = (
+            compressor is not None
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+        )
+        if compressor is not None and not defer_insert_cache:
             indexer_result, _ = maybe_execute_in_parallel(
                 prepare_indexer,
                 lambda: compressor.insert_cache(
@@ -1249,6 +1273,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             kv,
             positions,
             attn_out,
+            cache_latent if defer_insert_cache else None,
+            cache_positions if defer_insert_cache else None,
         )
 
     def _fused_wqa_wkv_gemm(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1392,7 +1418,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         kv: torch.Tensor,
         positions: torch.Tensor,
         out: torch.Tensor,
+        deferred_cache_latent: torch.Tensor | None = None,
+        deferred_cache_positions: torch.Tensor | None = None,
     ) -> None:
+        if (
+            self.compressor is not None
+            and deferred_cache_latent is not None
+            and deferred_cache_positions is not None
+        ):
+            self.compressor.insert_cache(
+                deferred_cache_latent, deferred_cache_positions, self.rotary_emb
+            )
         if self.indexer is not None and index_q is not None:
             assert index_weights is not None
             q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
@@ -1600,6 +1636,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # DeepseekV4SWACache.
         if not self.is_kv_source:
             return None
+        if getattr(self, "_host_kv_offload", False):
+            # Compressed KV (720 B/tok) lives in shared pinned Host RAM;
+            # only Indexer K (176 B/tok) stays in the GPU HMA pool.
+            return None
         return FullAttentionManager.layer_config(
             self.get_compressed_kv_cache_spec(vllm_config)
         )
@@ -1653,6 +1693,7 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         self.dtype = dtype
         self.compress_ratio = compress_ratio
         vllm_config = get_current_vllm_config()
+        self._vllm_config = vllm_config
         self.sparse_logits = vllm_config.attention_config.indexer_sparse_logits
         self.candidate_indexer = False
         # aiter's paged MXFP4 kernels write this cache and read it in place.
@@ -1667,6 +1708,22 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]
         self.kv_cache = kv_cache.squeeze(1)
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_offload import (
+            ensure_host_kv_offload_manager,
+            host_kv_offload_enabled,
+        )
+
+        if host_kv_offload_enabled():
+            # self.kv_cache has shape [num_gpu_blocks, states_per_block, 68];
+            # derive the ACTUAL resolved token block_size (128) rather than
+            # __init__-time cache_config.block_size (which may still be 64).
+            actual_block_size = int(self.kv_cache.shape[1]) * self.compress_ratio
+            ensure_host_kv_offload_manager(
+                num_gpu_blocks=self.kv_cache.shape[0],
+                block_size=actual_block_size,
+                vllm_config=self._vllm_config,
+                device=self.kv_cache.device,
+            )
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # head_dim already carries the fp8 scale padding

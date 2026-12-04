@@ -160,11 +160,28 @@ class DFlashSpeculator(DraftModelSpeculator):
         else:
             cudagraph_mode = CUDAGraphMode.NONE
 
+        dspark_req_sizes: list[int] | None = None
+        dspark_max_tokens: int | None = None
+        raw_dspark_rs = os.environ.get("VLLM_DSV41_DSPARK_REQ_SIZES", "").strip()
+        if raw_dspark_rs and raw_dspark_rs.lower() not in ("0", "off", "none"):
+            parsed = sorted(
+                {
+                    int(x)
+                    for x in raw_dspark_rs.split(",")
+                    if x.strip() and 1 <= int(x) <= self.max_num_reqs
+                }
+            )
+            if parsed:
+                dspark_req_sizes = parsed
+                dspark_max_tokens = parsed[-1] * self.num_query_per_req
+
         self.query_cudagraph_manager = DFlashCudaGraphManager(
             self.vllm_config,
             self.device,
             cudagraph_mode,
             decode_query_lens={self.num_query_per_req: self.max_num_reqs},
+            decode_request_sizes=dspark_req_sizes,
+            decode_max_tokens_override=dspark_max_tokens,
         )
 
     def capture(self) -> None:
@@ -649,11 +666,31 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
-            # sync, and skip the query pass.
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
-            )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            # sync, and skip the query pass. Replay the captured ctx-prep CUDA
+            # graph when available to avoid eager Python/kernel launch overhead.
+            ctx_graphs = getattr(self, "_ctx_prep_graphs", None)
+            if (
+                not dummy_run
+                and not is_profile
+                and getattr(self, "_ctx_split_ready", False)
+                and ctx_graphs is not None
+                and (num_reqs, num_target_tokens) in ctx_graphs
+            ):
+                self._prepare_graph_replay(
+                    input_batch,
+                    num_reqs,
+                    last_hidden_states,
+                    aux_hidden_states,
+                    num_rejected,
+                    dummy_run,
+                    num_context_override=num_target_tokens,
+                )
+                ctx_graphs[(num_reqs, num_target_tokens)].replay()
+            else:
+                self._store_hidden_states(
+                    num_target_tokens, last_hidden_states, aux_hidden_states
+                )
+                self._precompute_context_kv(0, num_target_tokens, dummy_run)
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (

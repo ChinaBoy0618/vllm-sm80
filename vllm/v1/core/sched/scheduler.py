@@ -430,7 +430,9 @@ class Scheduler(SchedulerInterface):
             from .dsv41_fixed_policy import FixedHistoryPolicy
 
             self.dsv41_history_policy = FixedHistoryPolicy(
-                logger, decay=spec.adaptive_verification_decay
+                logger,
+                decay=spec.adaptive_verification_decay,
+                vllm_config=vllm_config,
             )
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
         # Scheduler iteration counter. Drives the PP+async decode-throttle

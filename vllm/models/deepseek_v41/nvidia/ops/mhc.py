@@ -69,7 +69,7 @@ def supports_mhc_overlap(vllm_config: VllmConfig) -> bool:
 # up to this many rows; larger ones keep the TileLang kernels.
 # Raised to 384 so 64-req/DP DSpark draft batches (M=320 at K=5) stay on
 # CuTe DSL mHC + PIX AmpereAllReduce instead of falling back to NCCL/TileLang.
-AMPERE_MHC_MAX_TOKENS = 384
+AMPERE_MHC_MAX_TOKENS = 576
 # SM90 runs the same kernels up to this many rows, with the coefficients on
 # CUDA cores (see ``_uses_mma``): on H100 at TP8 with five draft tokens they
 # beat the stock boundary, whose projection runs on DeepGEMM's tensor-core

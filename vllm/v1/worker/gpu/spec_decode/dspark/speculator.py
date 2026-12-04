@@ -727,6 +727,7 @@ class DSparkSpeculator(DFlashSpeculator):
                 for nr, _nt in full_pairs:
                     max_c = self._num_graph_context_tokens(nr)
                     buckets = tuple(sorted({
+                        min(nr, max_c),
                         min(nr * 2, max_c),
                         min(nr * 4, max_c),
                         max_c,

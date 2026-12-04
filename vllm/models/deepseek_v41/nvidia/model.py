@@ -1860,7 +1860,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             for layer in islice(self.layers, cut, self.end_layer):
                 attn = typing.cast(DeepseekV4DecoderLayer, layer).attn
                 metadata_prefixes.add(attn.swa_cache_layer.prefix)
-                if attn.compressed_cache_prefix is not None:
+                if attn.compressed_cache_prefix is not None and not getattr(
+                    attn, "_host_kv_offload", False
+                ):
                     metadata_prefixes.add(attn.compressed_cache_prefix)
                 if attn.indexer is not None:
                     metadata_prefixes.add(attn.indexer.k_cache.prefix)

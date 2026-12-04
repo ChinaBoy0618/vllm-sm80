@@ -1249,6 +1249,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
                     self.kv_connector.reset_capture_state()
+                    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_offload import (
+                        get_host_kv_offload_manager,
+                    )
+
+                    _dsv41_offload_mgr = get_host_kv_offload_manager()
+                    if _dsv41_offload_mgr is not None:
+                        _dsv41_offload_mgr.reset_capture_state()
 
             # Warmup activations stay cached on the capture streams, which
             # nothing allocates from after capture; release them.

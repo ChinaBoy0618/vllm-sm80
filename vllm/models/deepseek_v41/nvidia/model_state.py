@@ -332,6 +332,13 @@ class DeepseekV41ModelState(DefaultModelState):
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
         self._replay_start_np[req_index] = new_req_data.replay_start
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_offload import (
+            get_host_kv_offload_manager,
+        )
+
+        mgr = get_host_kv_offload_manager()
+        if mgr is not None:
+            mgr.on_add_request(req_index)
         if self.decoder_replay_layers is not None:
             params = new_req_data.sampling_params
             self._keeps_rows_np[req_index] = (
@@ -346,6 +353,17 @@ class DeepseekV41ModelState(DefaultModelState):
         self, input_batch: InputBatch, req_states: RequestState
     ) -> dict[str, torch.Tensor | None]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_offload import (
+            get_host_kv_offload_manager,
+        )
+
+        mgr = get_host_kv_offload_manager()
+        if mgr is not None:
+            mgr.prepare_step(
+                input_batch.idx_mapping,
+                input_batch.num_reqs,
+                req_ids=input_batch.req_ids[: input_batch.num_reqs],
+            )
         if self.lookback_token_ids is None:
             return model_inputs
         self._fill_lookback(input_batch, req_states)
@@ -406,6 +424,20 @@ class DeepseekV41ModelState(DefaultModelState):
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_offload import (
+            get_host_kv_offload_manager,
+        )
+
+        mgr = get_host_kv_offload_manager()
+        if mgr is not None and not torch.cuda.is_current_stream_capturing():
+            # Keep request_state_indices valid for dummy capture runs;
+            # reset_capture_state() clears dummy LRU state after capture.
+            dummy_idx = torch.arange(
+                min(num_reqs, mgr.max_num_reqs),
+                dtype=torch.int32,
+                device=mgr.device,
+            )
+            mgr.prepare_step(dummy_idx, min(num_reqs, mgr.max_num_reqs))
         if self._in_graph_text_embed:
             model_inputs.pop("inputs_embeds", None)
         if self.lookback_token_ids is not None:

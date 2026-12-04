@@ -1204,6 +1204,46 @@ def _kv_cache_device_name(vllm_config: VllmConfig) -> str:
     return "GPU" if device_type == "cuda" else device_type.upper()
 
 
+def _get_decode_steady_state_concurrency(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+) -> float:
+    """Steady-state decode concurrency when SWA/recycling groups hold only
+    active decode-window blocks (1 + num_speculative_tokens in-flight) instead
+    of peak chunked-prefill admission blocks (`max_num_batched_tokens`)."""
+    max_model_len = vllm_config.model_config.max_model_len
+    spec_cfg = vllm_config.speculative_config
+    decode_in_flight = 1 + (
+        int(spec_cfg.num_speculative_tokens)
+        if spec_cfg is not None and spec_cfg.num_speculative_tokens
+        else 0
+    )
+    num_blocks_per_request = 0
+    host_blocks_per_request = 0
+    for group in kv_cache_config.kv_cache_groups:
+        decode_cap = group.manager_cls.max_admission_blocks(
+            group.manager_config,
+            group.block_size,
+            max_in_flight_tokens=decode_in_flight,
+            max_model_len=max_model_len,
+        )
+        required = (
+            decode_cap
+            if decode_cap is not None
+            else group.max_allocated_blocks_per_request(vllm_config)
+        )
+        if group.host_resident:
+            host_blocks_per_request += required
+        else:
+            num_blocks_per_request += required
+    limits = [kv_cache_config.num_blocks / num_blocks_per_request]
+    if host_blocks_per_request:
+        assert kv_cache_config.hisparse_host_num_blocks is not None
+        limits.append(
+            kv_cache_config.hisparse_host_num_blocks / host_blocks_per_request
+        )
+    return min(limits)
+
+
 def update_kv_cache_capacity(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
 ) -> None:
@@ -1215,14 +1255,36 @@ def update_kv_cache_capacity(
     pools = _kv_cache_device_name(vllm_config)
     if vllm_config.attention_config.hisparse_config is not None:
         pools += " + host"
-    logger.info_once(
-        "%s KV cache size: %s tokens, "
-        "Maximum concurrency for %s tokens per request: %.2fx",
-        pools,
-        f"{num_tokens:,}",
-        f"{max_model_len:,}",
-        max_concurrency,
+    decode_concurrency = _get_decode_steady_state_concurrency(
+        vllm_config, kv_cache_config
     )
+    decode_tokens = int(decode_concurrency * max_model_len)
+    if decode_tokens > num_tokens:
+        logger.info_once(
+            "%s KV cache size: %s tokens, "
+            "Maximum concurrency for %s tokens per request: %.2fx "
+            "(dynamic range: %s-%s tokens / %.2fx-%.2fx, "
+            "all-prefill worst-case vs steady-state decode; "
+            "shared pool: %s blocks)",
+            pools,
+            f"{num_tokens:,}",
+            f"{max_model_len:,}",
+            max_concurrency,
+            f"{num_tokens:,}",
+            f"{decode_tokens:,}",
+            max_concurrency,
+            decode_concurrency,
+            f"{kv_cache_config.num_blocks:,}",
+        )
+    else:
+        logger.info_once(
+            "%s KV cache size: %s tokens, "
+            "Maximum concurrency for %s tokens per request: %.2fx",
+            pools,
+            f"{num_tokens:,}",
+            f"{max_model_len:,}",
+            max_concurrency,
+        )
 
 
 class BlockHashListWithBlockSize:

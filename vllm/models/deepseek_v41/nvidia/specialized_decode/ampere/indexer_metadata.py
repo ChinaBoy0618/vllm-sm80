@@ -24,7 +24,11 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.triton_utils import triton
-from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
+from vllm.v1.attention.backend import (
+    AttentionCGSupport,
+    CommonAttentionMetadata,
+    MultipleOf,
+)
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.mla.indexer import (
@@ -280,3 +284,22 @@ class AmpereIndexerBackend(DeepseekV41IndexerBackend):
     @staticmethod
     def get_builder_cls() -> type[AmpereIndexerMetadataBuilder]:
         return AmpereIndexerMetadataBuilder
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec=None,
+    ) -> list[int | MultipleOf]:
+        from .host_kv_offload import host_kv_offload_enabled
+
+        if host_kv_offload_enabled():
+            import os
+
+            # Pack 8x 128-tok Indexer K pages into 1024-tok blocks (~174 KB)
+            # so HMA packs 10 SWA layers per KV group (ONLY 5 SWA groups total,
+            # 3 fewer than pure-GPU baseline's 8!), halving page-table length
+            # and aligning 1:1 with LMCACHE_CHUNK_SIZE=1024.
+            blk = int(os.environ.get("VLLM_DSV41_OFFLOAD_INDEXER_BLOCK_SIZE", "1024"))
+            return [blk]
+        return DeepseekV41IndexerBackend.get_supported_kernel_block_sizes(
+            kv_cache_spec
+        )

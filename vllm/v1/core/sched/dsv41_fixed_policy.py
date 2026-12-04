@@ -11,15 +11,17 @@ import os
 import time
 from types import SimpleNamespace
 from .dsv41_measured_policy import (
+    CapturedGraphIndex,
     OnlineCostModel,
     Policy,
     _CG_CAPTURE_SIZES,
     costs as _static_costs,
+    effective_costs as _effective_costs,
 )
 
 
 class FixedHistoryPolicy:
-    def __init__(self, logger, decay=0.95):
+    def __init__(self, logger, decay=0.95, vllm_config=None):
         if isinstance(decay, bool) or not math.isfinite(decay) or not 0 <= decay < 1:
             raise ValueError("invalid history decay")
         self.logger = logger
@@ -31,15 +33,20 @@ class FixedHistoryPolicy:
         self._step_seq = 0
         self._last_batch_fb = None
         self._next_cost_log = 100
+        self._batch_target_k = None
+        self.graph_index = CapturedGraphIndex.from_vllm_config(vllm_config)
         online_enabled = (
             os.environ.get("VLLM_DSV41_ONLINE_COST_MODEL", "1").strip().lower()
             not in ("0", "false", "off", "no")
         )
         self.cost_model = OnlineCostModel() if online_enabled else None
         self.logger.info(
-            "DSV41 fixed measured CPU policy enabled: decay=%s; online_cost_model=%s; no hot loader",
+            "DSV41 fixed measured CPU policy enabled: decay=%s; online_cost_model=%s; graph_aware=%s (full=%s, piecewise=%s)",
             decay,
             online_enabled,
+            self.graph_index.enabled,
+            self.graph_index.by_width if self.graph_index.enabled else "off",
+            self.graph_index.piecewise_tokens if self.graph_index.enabled else [],
         )
 
     def make_entry(self, request):
@@ -110,6 +117,82 @@ class FixedHistoryPolicy:
         else:
             self._k0_cohort_steps = 0
             self._k0_cohort_conc = concurrency
+        allow_k0 = os.environ.get("VLLM_DSV41_ALLOW_K0", "0") == "1"
+        probe_interval = int(os.environ.get("VLLM_DSV41_K0_PROBE_INTERVAL", "512"))
+        k0_probe_due = all_k0 and self._k0_cohort_steps >= probe_interval
+        # Fast path on steady-state all-k=0 steps: skip 96x redundant Python
+        # policy evaluations (~0.8 ms/step at c=96) when no request is fresh,
+        # no probe is due, and the cost model has not crossed a refresh bucket.
+        obs_bucket = (self.cost_model.obs_count // 16) if self.cost_model is not None else 0
+        if (
+            all_k0
+            and allow_k0
+            and not k0_probe_due
+            and self._k0_cohort_steps > 0
+            and obs_bucket == getattr(self, "_k0_last_obs_bucket", -1)
+            and all(
+                not e.fresh and not e.failed and e.seq > 0
+                for r in requests
+                if (e := self.active.get(r.request_id)) is not None
+                and getattr(r, "verification_draft_limit", None) is None
+            )
+        ):
+            self._batch_target_k = 0
+            return {
+                r.request_id: 0
+                for r in requests
+                if r.request_id in self.active
+                and getattr(r, "verification_draft_limit", None) is None
+            }
+        if all_k0:
+            self._k0_last_obs_bucket = obs_bucket
+        allowed_batch = self.graph_index.allowed_ks(concurrency, allow_k0)
+        precomputed_costs = _effective_costs(
+            concurrency,
+            cost_model=self.cost_model,
+            graph_index=self.graph_index,
+        )
+        needs_init = any(
+            (e := self.active.get(r.request_id)) is not None
+            and getattr(r, "verification_draft_limit", None) is None
+            and e.seq == 0
+            and not e.fresh
+            for r in requests
+        )
+        if needs_init:
+            init_k = Policy.choose_initial_k(
+                concurrency,
+                cost_model=self.cost_model,
+                graph_index=self.graph_index,
+            )
+            active_running_ks = [
+                self.active[r.request_id].k
+                for r in requests
+                if r.request_id in self.active
+                and getattr(r, "verification_draft_limit", None) is None
+                and (self.active[r.request_id].seq > 0 or self.active[r.request_id].k == 0)
+            ]
+            cohort_init_k = (
+                0
+                if (
+                    allow_k0
+                    and 0 in allowed_batch
+                    and len(active_running_ks) >= 4
+                    and sum(1 for kv in active_running_ks if kv == 0)
+                    > len(active_running_ks) // 2
+                )
+                else init_k
+            )
+        else:
+            cohort_init_k = 5
+
+        prev_ks_map = {
+            r.request_id: self.active[r.request_id].k
+            for r in requests
+            if r.request_id in self.active
+            and getattr(r, "verification_draft_limit", None) is None
+        }
+
         for r in requests:
             entry = self.active.get(r.request_id)
             if (
@@ -117,7 +200,19 @@ class FixedHistoryPolicy:
                 or getattr(r, "verification_draft_limit", None) is not None
             ):
                 continue
-            if not self.is_disabled(entry) and (entry.fresh or entry.k == 0):
+            if entry.seq == 0 and not entry.fresh:
+                entry.k = cohort_init_k
+                if cohort_init_k == 0:
+                    entry.plugin.trimmed = True
+            # If a sudden concurrency surge pushes an active request's retained
+            # width out of captured CUDA graphs, immediately re-select in-graph.
+            out_of_graph_now = (
+                self.graph_index.enabled
+                and not self.graph_index.in_graph(concurrency, entry.k)
+            )
+            if not self.is_disabled(entry) and (
+                entry.fresh or entry.k == 0 or out_of_graph_now
+            ):
                 was_trimmed = bool(getattr(entry.plugin, "trimmed", False))
                 try:
                     k = entry.plugin.choose(
@@ -126,13 +221,16 @@ class FixedHistoryPolicy:
                             concurrency=concurrency,
                             cohort_size=len(requests),
                             cost_model=self.cost_model,
+                            graph_index=self.graph_index,
                             step_seq=self._step_seq,
                             k0_cohort_steps=self._k0_cohort_steps,
+                            precomputed_costs=precomputed_costs,
+                            precomputed_allowed=allowed_batch,
                         )
                     )
-                    min_k = 0 if os.environ.get("VLLM_DSV41_ALLOW_K0", "0") == "1" else 1
-                    if type(k) is not int or not min_k <= k <= 5 or k > entry.k + 1:
-                        raise ValueError("policy width outside allowed transition")
+                    min_k = 0 if allow_k0 else 1
+                    if type(k) is not int or not min_k <= k <= 5:
+                        raise ValueError("policy width outside allowed range")
                     avail = len(getattr(r, "spec_token_ids", ()) or ())
                     if avail > 0 and k > avail:
                         k = avail
@@ -170,92 +268,129 @@ class FixedHistoryPolicy:
                     if entry is not None and not self.is_disabled(entry):
                         entry.k = cohort_k
                     result[rid] = cohort_k
+        self._batch_target_k = None
+        any_pos_result = any(kv > 0 for kv in result.values())
+        any_observed_entry = any(
+            (e := self.active.get(rid)) is not None and e.seq > 0
+            for rid in result
+        )
         if (
-            len(result) >= 8
+            len(result) >= 2
             and os.environ.get("VLLM_DSV41_BATCH_CAP", "1") != "0"
+            and any_pos_result
+            and any_observed_entry
+            and not k0_probe_due
         ):
             rids = list(result.keys())
             entries = [self.active.get(rid) for rid in rids]
-            trimmed_cnt = sum(
-                1
-                for e in entries
-                if e is not None and getattr(e.plugin, "trimmed", False)
-            )
-            if trimmed_cnt >= len(rids) // 2 and all(
-                e is not None and hasattr(e.plugin, "expected_tokens")
+            req_by_id = {r.request_id: r for r in requests}
+            if all(
+                e is not None
+                and not self.is_disabled(e)
+                and hasattr(e.plugin, "expected_tokens_all")
                 for e in entries
             ):
-                Es = [e.plugin.expected_tokens() for e in entries]
-                cur_ks = [result[rid] for rid in rids]
                 b_cnt = len(rids)
-                dspark_step_ms = 0.40 if b_cnt >= 32 else (0.25 if b_cnt >= 16 else 0.15)
-                static_c_ms = [v * 1000.0 for v in _static_costs(b_cnt)]
+                Es = [e.plugin.expected_tokens_all() for e in entries]
+                cur_ks = [result[rid] for rid in rids]
+                prev_ks = [prev_ks_map.get(rid, cur_ks[i]) for i, rid in enumerate(rids)]
+                avails = [
+                    len(getattr(req_by_id.get(rid), "spec_token_ids", ()) or ())
+                    for rid in rids
+                ]
 
-                def _batch_ms(ks_vec):
-                    m_val = sum(1 + kv for kv in ks_vec)
-                    cg_val = m_val
-                    for sz in _CG_CAPTURE_SIZES:
-                        if sz >= m_val:
-                            cg_val = sz
-                            break
+                def _batch_ms(ks_vec: list[int]) -> float:
                     if self.cost_model is not None:
-                        base = self.cost_model._predict_global_ms(
-                            float(b_cnt), 0.4 * m_val + 0.6 * cg_val
+                        return self.cost_model.predict_batch_ms(
+                            b_cnt, ks_vec, graph_index=self.graph_index
+                        )
+                    max_k = max(ks_vec)
+                    if max_k == 0:
+                        from .dsv41_measured_policy import cost0 as _static_cost0
+
+                        c0_s = _static_cost0(b_cnt, graph_index=self.graph_index)
+                        if c0_s is not None and c0_s > 0.0:
+                            return c0_s * 1000.0
+                    static_c_ms = [v * 1000.0 for v in _static_costs(b_cnt)]
+                    eff_k = max(1.0, min(5.0, sum(1 + kv for kv in ks_vec) / b_cnt - 1.0))
+                    lo_i = int(eff_k) - 1
+                    hi_i = min(4, lo_i + 1)
+                    frac = eff_k - (lo_i + 1)
+                    return static_c_ms[lo_i] * (1.0 - frac) + static_c_ms[hi_i] * frac
+
+                def _batch_tps(ks_vec: list[int]) -> float:
+                    tok = sum(Es[i][ks_vec[i]] for i in range(b_cnt))
+                    return tok / max(0.5, _batch_ms(ks_vec))
+
+                # Pure batch-level throughput objective: compare mixed-width
+                # (keeping k_i >= 1 when speculative so DSpark is never wasted
+                # on k=0 stragglers) against every uniform in-graph width.
+                allowed_pos = [ak for ak in allowed_batch if ak >= 1]
+                min_pos = allowed_pos[0] if allowed_pos else 1
+                mix_pos = [
+                    min(avails[i], max(min_pos, cur_ks[i]))
+                    if avails[i] > 0
+                    else max(min_pos, cur_ks[i])
+                    for i in range(b_cnt)
+                ]
+                cands: list[list[int]] = []
+                if allowed_pos:
+                    cands.append(mix_pos)
+                obs_cnt = sum(
+                    1
+                    for i, e in enumerate(entries)
+                    if e.plugin.risk[0] >= (1.0 if b_cnt >= 32 else 2.0) or prev_ks[i] == 0
+                )
+                all_observed = obs_cnt >= max(1, (b_cnt + 1) // 2)
+                for uk in allowed_batch:
+                    if uk == 0 and not all_observed:
+                        continue
+                    if uk > 0:
+                        cands.append(
+                            [min(avails[i], uk) if avails[i] > 0 else uk for i in range(b_cnt)]
                         )
                     else:
-                        eff_m = 0.4 * m_val + 0.6 * cg_val
-                        eff_k = max(1.0, min(5.0, eff_m / max(1, b_cnt) - 1.0))
-                        lo_i = int(eff_k) - 1
-                        hi_i = min(4, lo_i + 1)
-                        frac = eff_k - (lo_i + 1)
-                        base = (
-                            static_c_ms[lo_i] * (1.0 - frac)
-                            + static_c_ms[hi_i] * frac
+                        cands.append([0] * b_cnt)
+
+                if cands:
+                    # Track unclamped batch-optimal uniform k so draft_budget()
+                    # keeps DSpark's k-aware tail split minimal (e.g. tail k=1
+                    # on prose c=32/48 -> -3.5..-6 ms/step) while still allowing
+                    # instant 1-step upward jumps to k=5 when acceptance rises.
+                    unclamped_ks = [
+                        uk for uk in allowed_batch if uk > 0 or all_observed
+                    ]
+                    if unclamped_ks:
+                        self._batch_target_k = max(
+                            unclamped_ks, key=lambda uk: _batch_tps([uk] * b_cnt)
                         )
-                    return base + (max(ks_vec) - 1) * dspark_step_ms
-
-                max_minority = max(2, b_cnt // 4)
-                # If >=75% of the batch already chose k=0 (DSpark bypass), cap
-                # any <=25% minority stragglers at k=1..5 to k=0 when all-k=0
-                # batch throughput beats mixed-k (where even 1 straggler forces
-                # all DP ranks to pay full DSpark + wider batch).
-                k0_cnt = sum(1 for kv in cur_ks if kv == 0)
-                if k0_cnt > 0 and (b_cnt - k0_cnt) <= max_minority:
-                    from .dsv41_measured_policy import cost0 as _static_cost0
-
-                    c0_s = _static_cost0(b_cnt)
-                    if c0_s is not None and c0_s > 0.0:
-                        c0_ms = c0_s * 1000.0
-                        cur_toks = sum(
-                            1.0 if cur_ks[i] == 0 else Es[i][cur_ks[i] - 1]
+                    best_cand = max(cands, key=_batch_tps)
+                    # Evaluate against retained prev_ks (if all in-graph) to prevent jitter.
+                    prev_in_graph = all(
+                        (not self.graph_index.enabled)
+                        or self.graph_index.in_graph(concurrency, kv)
+                        for kv in prev_ks
+                    )
+                    if prev_in_graph and _batch_tps(best_cand) <= _batch_tps(prev_ks) * 1.015:
+                        chosen_ks = [
+                            min(avails[i], prev_ks[i]) if (avails[i] > 0 and prev_ks[i] > 0) else prev_ks[i]
                             for i in range(b_cnt)
-                        )
-                        if (b_cnt / c0_ms) > (cur_toks / _batch_ms(cur_ks)) * 1.01:
-                            cur_ks = [0] * b_cnt
-                while max(cur_ks) > 1 and min(cur_ks) >= 1:
-                    hi = max(cur_ks)
-                    at_hi = [i for i, kv in enumerate(cur_ks) if kv == hi]
-                    # Only cap a true minority (<=25%) of trimmed outlier requests;
-                    # never cap a large high-acceptance cohort (e.g. 50/50 mixed
-                    # counting+prose) or untrimmed k=5 requests still warming up.
-                    if len(at_hi) > max_minority or any(
-                        not getattr(entries[i].plugin, "trimmed", False)
-                        for i in at_hi
-                    ):
-                        break
-                    cand_ks = [min(kv, hi - 1) for kv in cur_ks]
-                    cur_tps = sum(Es[i][cur_ks[i] - 1] for i in range(b_cnt)) / _batch_ms(cur_ks)
-                    cand_tps = sum(Es[i][cand_ks[i] - 1] for i in range(b_cnt)) / _batch_ms(cand_ks)
-                    if cand_tps > cur_tps * 1.005:
-                        cur_ks = cand_ks
+                        ]
                     else:
-                        break
-                for i, rid in enumerate(rids):
-                    if cur_ks[i] != result[rid]:
-                        result[rid] = cur_ks[i]
+                        chosen_ks = best_cand
+                    for i, rid in enumerate(rids):
                         e = entries[i]
-                        if e is not None and not self.is_disabled(e):
-                            e.k = cur_ks[i]
+                        if chosen_ks[i] != result[rid]:
+                            result[rid] = chosen_ks[i]
+                            if e is not None and not self.is_disabled(e):
+                                e.k = chosen_ks[i]
+                        if (
+                            e is not None
+                            and not self.is_disabled(e)
+                            and chosen_ks[i] < 5
+                            and e.seq >= 1
+                        ):
+                            e.plugin.trimmed = True
         return result
 
     def scheduled(self, output, residents, concurrency):
@@ -267,12 +402,19 @@ class FixedHistoryPolicy:
             if num_sched:
                 batch_b = len(num_sched)
                 batch_m = sum(num_sched.values())
+                max_q = max(num_sched.values())
                 is_pure_decode = (
                     not prefilling
                     and batch_b >= 1
-                    and batch_m >= 2
+                    and batch_m >= 1
                     and batch_m <= batch_b * 6
-                    and len(output.scheduled_spec_decode_tokens) == batch_b
+                    and (
+                        len(output.scheduled_spec_decode_tokens) == batch_b
+                        or (
+                            len(output.scheduled_spec_decode_tokens) == 0
+                            and batch_m == batch_b
+                        )
+                    )
                 )
                 output._dsv41_batch_stamp = (
                     self._step_seq,
@@ -280,6 +422,7 @@ class FixedHistoryPolicy:
                     is_pure_decode,
                     batch_b,
                     batch_m,
+                    max_q,
                 )
         if not self.active:
             return
@@ -310,7 +453,7 @@ class FixedHistoryPolicy:
         stamp = getattr(output, "_dsv41_batch_stamp", None)
         if stamp is None:
             return
-        step_seq, sent, is_pure_decode, batch_b, batch_m = stamp
+        step_seq, sent, is_pure_decode, batch_b, batch_m, max_q = stamp
         now = (
             self.feedback_time
             if self.feedback_time is not None
@@ -329,12 +472,29 @@ class FixedHistoryPolicy:
         dt = now - prev[1]
         if not 0.0005 < dt < 0.5:
             return
+        # Classify graph regime (FULL vs PIECEWISE) and ignore out-of-graph eager steps.
+        is_full_step = True
+        if self.graph_index.enabled:
+            is_full_step = self.graph_index.in_full_batch(batch_b, batch_m, max_q=max_q)
+            if not is_full_step:
+                in_pw = bool(
+                    self.graph_index.piecewise_tokens
+                    and self.graph_index.piecewise_tokens[-1] >= batch_m
+                )
+                if not in_pw:
+                    return
         try:
-            if self.cost_model.observe(batch_b, batch_m, dt):
+            if self.cost_model.observe(
+                batch_b,
+                batch_m,
+                dt,
+                is_full=is_full_step,
+                graph_index=self.graph_index,
+            ):
                 if self.cost_model.obs_count >= self._next_cost_log:
                     self.logger.info(
                         "DSV41 online cost model updated: %s",
-                        self.cost_model.diagnostics(),
+                        self.cost_model.diagnostics(graph_index=self.graph_index),
                     )
                     self._next_cost_log = (
                         500
@@ -406,7 +566,14 @@ class FixedHistoryPolicy:
             self.fail(rid, entry, exc)
 
     def draft_budget(self, request) -> int | None:
-        """Max draft tokens this request can possibly use on the next step."""
+        """Max draft tokens this request can possibly use on the next step.
+
+        Returns 0 when bypassed at k=0 (skips DSpark completely). When trimmed
+        at 1 <= k < 5, returns the batch-optimal target width so DSpark runs its
+        k-aware split tail graph (`nr * k` tokens + `k` Markov steps instead of
+        always burning `k=5`), while instantly opening back to 5 whenever the
+        unclamped throughput estimator wants to climb.
+        """
         entry = self.active.get(request.request_id)
         if entry is None or self.is_disabled(entry):
             return None
@@ -414,14 +581,16 @@ class FixedHistoryPolicy:
             return 0
         if not getattr(entry.plugin, "trimmed", False) or entry.k >= 5:
             return 5
+        if self._batch_target_k is not None:
+            return max(entry.k, min(5, self._batch_target_k))
         diag = getattr(entry.plugin, "diagnostics", None)
         scores = diag.get("score") if isinstance(diag, dict) else None
-        if (
-            isinstance(scores, list)
-            and len(scores) >= 5
-            and scores[entry.k] >= scores[entry.k - 1] * 1.01
-        ):
-            return min(5, entry.k + 1)
+        if isinstance(scores, list) and len(scores) >= 5:
+            cur_sc = scores[entry.k - 1]
+            if scores[4] >= cur_sc * 1.01:
+                return 5
+            if scores[entry.k] >= cur_sc * 1.01:
+                return min(5, entry.k + 1)
         return entry.k
 
     def forget(self, request_id):

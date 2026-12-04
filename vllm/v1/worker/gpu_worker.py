@@ -818,11 +818,25 @@ class Worker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
-            return reserve_mm_ipc_gpu_memory(
+            avail_kv_bytes = reserve_mm_ipc_gpu_memory(
                 kv_cache_memory_bytes,
                 self.model_config.multimodal_config,
                 getattr(self.parallel_config, "_api_process_count", 1),
             )
+            from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_offload import (
+                estimate_host_kv_offload_gpu_bytes,
+            )
+
+            offload_reserve = estimate_host_kv_offload_gpu_bytes(self.vllm_config)
+            if offload_reserve > 0:
+                avail_kv_bytes = max(0, avail_kv_bytes - offload_reserve)
+                logger.info(
+                    "DSV41 Host KV Offload: reserved %s GiB for GPU Hot-Buffer/"
+                    "Tail/Staging; remaining %s GiB for GPU Indexer K + SWA pool.",
+                    format_gib(offload_reserve),
+                    format_gib(avail_kv_bytes),
+                )
+            return avail_kv_bytes
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
@@ -890,6 +904,21 @@ class Worker(WorkerBase):
             - profile_result.non_kv_cache_memory
             - cudagraph_memory_estimate
         )
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_offload import (
+            estimate_host_kv_offload_gpu_bytes,
+        )
+
+        offload_reserve = estimate_host_kv_offload_gpu_bytes(self.vllm_config)
+        if offload_reserve > 0:
+            self.available_kv_cache_memory_bytes = max(
+                0, self.available_kv_cache_memory_bytes - offload_reserve
+            )
+            logger.info_once(
+                "DSV41 Host KV Offload: reserved %s GiB for GPU Hot-Buffer/"
+                "Tail/Staging; remaining %s GiB for GPU Indexer K + SWA pool.",
+                format_gib(offload_reserve),
+                format_gib(self.available_kv_cache_memory_bytes),
+            )
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(

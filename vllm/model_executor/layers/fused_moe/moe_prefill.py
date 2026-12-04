@@ -51,6 +51,16 @@ def eligible(
     ni = w2.shape[1] * 16 if w2.ndim == 3 else -1
     if ni not in (2304, 1152, 576):
         return False
+    import os
+
+    if (
+        E == 384
+        and ni == 576
+        and expert_map is None
+        and os.environ.get("VLLM_DSV4_MXFP4_DECODE", "0") == "1"
+        and os.environ.get("VLLM_DSV4_MXFP4_TP4_HYBRID", "1") == "1"
+    ):
+        min_m = max(min_m, 577)
     return (
         min_m <= x.shape[0] <= 12288
         and x.shape[1] == 5120
