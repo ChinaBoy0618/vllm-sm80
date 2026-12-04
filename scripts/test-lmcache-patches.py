@@ -213,6 +213,29 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual(adapter.get_failed_retrieve_req_ids(), set())
             self.assertEqual(connector.get_block_ids_with_load_errors(), {10, 11})
 
+    def test_host_shm_kv_group_patch(self):
+        # 0013: externally owned POSIX-SHM registration + mixed {"cuda", "cpu"}
+        # device detection + connector injection hook must be present.
+        from lmcache.v1.platform.cache_context import _detect_device_type
+        from lmcache.v1.platform.cpu.shm import (
+            CpuShmTensorWrapper,
+            migrate_to_shm_and_wrap,
+            register_external_shm_storage,
+        )
+
+        t = torch.zeros((4, 1, 8, 288), dtype=torch.uint8)
+        register_external_shm_storage(t, "/vllm_test_ext_shm.bin", segment_nbytes=t.nbytes)
+        w = migrate_to_shm_and_wrap(t)
+        self.assertIsInstance(w, CpuShmTensorWrapper)
+        self.assertEqual(w.shm_name, "/vllm_test_ext_shm.bin")
+        self.assertEqual(w.nbytes, t.nbytes)
+
+        class _CudaStub:
+            device_type = "cuda"
+
+        self.assertEqual(_detect_device_type([w, _CudaStub()]), "cuda")
+        self.assertTrue(hasattr(LMCacheMPConnector, "_inject_dsv41_host_kv_caches"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -121,6 +121,20 @@ rather than mixes with any base image package. Verify at runtime that
     - keeps backward compatibility (`KVConnectorTransferResults = None` fallback)
       for the older vLLM bundled inside the official LMCache server image.
 
+13. `0013-host-shm-kv-group.patch`
+    - adds `register_external_shm_storage()` in `lmcache/v1/platform/cpu/shm.py`
+      so externally owned POSIX SHM pools (DeepSeek-V4.1 `SharedHostKVPool`) are
+      wrapped zero-copy via `CpuShmTensorWrapper` without migration or unlink;
+    - allows mixed `{"cuda", "cpu"}` KV cache sets in `create_cache_context` and
+      `GPUCacheContext`, tracking per-kernel-group CPU-SHM membership;
+    - adds a direct zero-PCIe host memcpy path in `transfer_kv_per_object_group`
+      for CPU-SHM kernel groups while keeping GPU kernel groups (Indexer K + SWA)
+      on the CUDA path, producing byte-identical serialized chunks between
+      pure-GPU `2P` prefill workers and Host-SHM `4D` decode workers;
+    - injects the 4 offloaded compressed KV layers immediately before their
+      matching `.indexer.k_cache` layers in `LMCacheMPConnector.register_kv_caches`
+      whenever `VLLM_DSV41_HOST_KV_OFFLOAD=1` is active.
+
 The server-image build runs `scripts/test-lmcache-patches.py`. It checks native
 extension ABI, salt isolation, mixed-size native-FS round trips, six-rank
 layout lifetime, and existing-file adoption. The DeepSeek client build also

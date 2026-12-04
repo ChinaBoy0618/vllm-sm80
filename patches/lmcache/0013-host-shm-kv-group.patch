@@ -1,0 +1,487 @@
+From: canoziia <canoziia@users.noreply.github.com>
+Subject: [PATCH] lmcache: mixed GPU + POSIX-SHM host KV cache groups (zero-PCIe)
+
+Supports DeepSeek-V4.1 Host KV Offload with LMCache MP server:
+- register_external_shm_storage() wraps existing /dev/shm SharedHostKVPool
+  segments zero-copy via CpuShmTensorWrapper without migration or unlink.
+- GPUCacheContext accepts mixed {"cuda", "cpu"} KV caches and tracks
+  per-kernel-group CPU-SHM membership.
+- _transfer_object_group() transfers CPU-SHM kernel groups via direct host
+  memcpy (zero PCIe traffic, zero GPU temp staging) while GPU kernel groups
+  (Indexer K + SWA) stay on the CUDA path, producing byte-identical chunks
+  across pure-GPU 2P prefill and Host-SHM 4D decode workers.
+- LMCacheMPConnector._inject_dsv41_host_kv_caches() attaches the 4 offloaded
+  compressed KV layers immediately before their matching .indexer.k_cache
+  layers whenever VLLM_DSV41_HOST_KV_OFFLOAD=1 is active.
+
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -771,6 +771,137 @@
+         assert self._connector_metadata is not None
+         return self._connector_metadata
+ 
++    @staticmethod
++    def _inject_dsv41_host_kv_caches(
++        kv_cache_config: Any,
++        kv_caches: dict[str, torch.Tensor],
++    ) -> tuple[Any, dict[str, torch.Tensor]]:
++        """When DeepSeek-V4.1 Host KV Offload is active, register its shared
++        `/dev/shm` compressed KV pool with LMCache's POSIX-SHM wrapper and
++        inject the 4 offloaded compressed KV layers right before their matching
++        `.indexer.k_cache` layers so L2 NVMe store/retrieve and 2P->4D PD
++        transfers use direct zero-PCIe host memcpy with byte-identical layouts.
++        """
++        try:
++            from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_offload import (
++                get_host_kv_offload_manager,
++                host_kv_offload_enabled,
++            )
++        except Exception:
++            return kv_cache_config, kv_caches
++
++        if not host_kv_offload_enabled():
++            return kv_cache_config, kv_caches
++        mgr = get_host_kv_offload_manager()
++        if mgr is None or not mgr.layers:
++            return kv_cache_config, kv_caches
++
++        import copy as _copy
++        import dataclasses as _dc
++        import os as _os
++
++        from lmcache.v1.platform.cpu.shm import register_external_shm_storage
++
++        pool = mgr.host_pool
++        if pool.raw_tensor is not None and pool.shm_path:
++            shm_name = "/" + _os.path.basename(pool.shm_path)
++            register_external_shm_storage(
++                pool.raw_tensor, shm_name, segment_nbytes=pool.total_bytes
++            )
++
++        # Map each offloaded source layer_id -> its indexer.k_cache layer name.
++        idx_by_lid: dict[int, str] = {}
++        for name in kv_caches:
++            if not name.endswith(".indexer.k_cache"):
++                continue
++            for lid in mgr.layers:
++                if f".layers.{lid}." in name or name.startswith(f"layers.{lid}."):
++                    idx_by_lid[lid] = name
++                    break
++        if not idx_by_lid:
++            return kv_cache_config, kv_caches
++
++        # Rebuild kv_caches inserting each compressed KV layer immediately
++        # before its matching indexer.k_cache (exact same order as pure-GPU 2P).
++        idx_to_lid = {v: k for k, v in idx_by_lid.items()}
++        new_kv_caches: dict[str, torch.Tensor] = {}
++        injected: dict[str, tuple[str, int]] = {}  # idx_name -> (cmp_name, head_size)
++        for name, tensor in kv_caches.items():
++            if name in idx_to_lid:
++                lid = idx_to_lid[name]
++                cmp_name = name[: -len(".indexer.k_cache")]
++                if cmp_name not in kv_caches:
++                    st = mgr.layers[lid]
++                    states_per_blk = st.spec.states_per_block
++                    num_blks = int(tensor.shape[0])
++                    hs = int(st.host_cache.shape[-1])
++                    cmp_flat = st.host_cache[: num_blks * states_per_blk]
++                    cmp_view = (
++                        cmp_flat.view(num_blks, states_per_blk, hs)
++                        if tensor.ndim == 3
++                        else cmp_flat.view(num_blks, 1, states_per_blk, hs)
++                    )
++                    new_kv_caches[cmp_name] = cmp_view
++                    injected[name] = (cmp_name, hs)
++            new_kv_caches[name] = tensor
++
++        if not injected or kv_cache_config is None:
++            return kv_cache_config, new_kv_caches
++
++        new_cfg = _copy.copy(kv_cache_config)
++        new_groups = []
++        for group in kv_cache_config.kv_cache_groups:
++            if not any(n in injected for n in group.layer_names):
++                new_groups.append(group)
++                continue
++            leaf_specs = getattr(group, "kv_cache_specs", None)
++            if leaf_specs is None:
++                leaf_specs = getattr(group.kv_cache_spec, "kv_cache_specs", None)
++            new_leaf_specs: dict[str, Any] = {}
++            new_names: list[str] = []
++            for n in group.layer_names:
++                if n in injected:
++                    cmp_name, cmp_hs = injected[n]
++                    new_names.append(cmp_name)
++                    if isinstance(leaf_specs, dict) and n in leaf_specs:
++                        orig_spec = leaf_specs[n]
++                        if hasattr(orig_spec, "head_size"):
++                            if _dc.is_dataclass(orig_spec):
++                                c_spec = _dc.replace(orig_spec, head_size=cmp_hs)
++                            else:
++                                c_spec = _copy.copy(orig_spec)
++                                c_spec.head_size = cmp_hs
++                        else:
++                            c_spec = _copy.copy(orig_spec)
++                        new_leaf_specs[cmp_name] = c_spec
++                new_names.append(n)
++                if isinstance(leaf_specs, dict) and n in leaf_specs:
++                    new_leaf_specs[n] = leaf_specs[n]
++            if hasattr(group, "kv_cache_specs"):
++                if _dc.is_dataclass(group):
++                    g_copy = _dc.replace(group, kv_cache_specs=new_leaf_specs)
++                else:
++                    g_copy = _copy.copy(group)
++                    g_copy.kv_cache_specs = new_leaf_specs
++            else:
++                g_copy = _copy.copy(group)
++                g_copy.layer_names = new_names
++                if new_leaf_specs:
++                    spec_copy = _copy.copy(group.kv_cache_spec)
++                    if _dc.is_dataclass(spec_copy):
++                        spec_copy = _dc.replace(spec_copy, kv_cache_specs=new_leaf_specs)
++                    else:
++                        spec_copy.kv_cache_specs = new_leaf_specs
++                    g_copy.kv_cache_spec = spec_copy
++            new_groups.append(g_copy)
++        new_cfg.kv_cache_groups = new_groups
++        logger.info(
++            "Injected %d DeepSeek-V4.1 Host-SHM compressed KV layers into LMCache "
++            "(zero-PCIe direct transfer)",
++            len(injected),
++        )
++        return new_cfg, new_kv_caches
++
+     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+         """
+         Initialize with the KV caches. Useful for pre-registering the
+@@ -781,6 +912,9 @@
+         """
+         logger.info("Registering kv caches!")
+         kv_cache_config = getattr(self, "_kv_cache_config", None)
++        kv_cache_config, kv_caches = self._inject_dsv41_host_kv_caches(
++            kv_cache_config, kv_caches
++        )
+         # Must precede both group-info creation and transfer registration so
+         # they see the same edited views.
+         layout_hints = vllm_layout_hints(self._vllm_config)
+--- a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
++++ b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
+@@ -510,8 +510,17 @@
+         This function expects the caller to stage the block ids (list[list[int]])
+         into GPU tensors and pass them in as `block_ids_gpu`.
+     """
+-    if _HAS_NATIVE_OBJECT_GROUP_TRANSFER and not any(
+-        isinstance(mo, GDSMemoryObject) for mo in memory_objs
++    has_cpu_groups = bool(
++        getattr(
++            cache_context,
++            "object_group_has_cpu_kernel_groups",
++            lambda _og: False,
++        )(object_group_id)
++    )
++    if (
++        _HAS_NATIVE_OBJECT_GROUP_TRANSFER
++        and not has_cpu_groups
++        and not any(isinstance(mo, GDSMemoryObject) for mo in memory_objs)
+     ):
+         _run_object_group_transfer_plan(
+             cache_context,
+@@ -531,6 +540,11 @@
+     kernel_group_ids = object_group.kernel_group_indices
+     is_h2d = direction == lmcache_native.TransferDirection.H2D
+ 
++    # For D2H store of mixed GPU + Host-SHM object groups, synchronize once so
++    # all worker GPU writes into `/dev/shm` are globally visible before CPU copy.
++    if has_cpu_groups and not is_h2d:
++        cache_context.stream.synchronize()
++
+     attn_desc = kv_groups_manager.get_attn_desc()
+     num_objects_to_skip = 0
+     if not attn_desc.is_full_attention(object_group_id) and is_h2d:
+@@ -568,13 +582,29 @@
+ 
+         # For H2D, copy from CPU to GPU tmp buffers before the kernel launch
+         if is_h2d:
+-            for chunk_idx, memory_obj in enumerate(memory_object_batch):
+-                lmcache_memcpy_async_h2d(
+-                    memory_obj,
+-                    cache_context.get_temp_object_group_buffer(
+-                        chunk_idx, object_group_id
+-                    ),
+-                )
++            if has_cpu_groups:
++                for kg_id in kernel_group_ids:
++                    if cache_context.is_cpu_kernel_group(kg_id):
++                        continue
++                    kg_off, kg_sz = cache_context.get_kernel_group_object_slice(
++                        object_group_id, kg_id
++                    )
++                    for chunk_idx, memory_obj in enumerate(memory_object_batch):
++                        src_u8 = memory_obj.raw_tensor.view(torch.uint8)[
++                            kg_off : kg_off + kg_sz
++                        ]
++                        dst_u8 = cache_context.get_temp_kernel_group_buffer(
++                            chunk_idx, kg_id
++                        ).view(torch.uint8).reshape(-1)
++                        dst_u8.copy_(src_u8, non_blocking=True)
++            else:
++                for chunk_idx, memory_obj in enumerate(memory_object_batch):
++                    lmcache_memcpy_async_h2d(
++                        memory_obj,
++                        cache_context.get_temp_object_group_buffer(
++                            chunk_idx, object_group_id
++                        ),
++                    )
+ 
+         # Do paged KV copy
+         for kernel_group_id in kernel_group_ids:
+@@ -607,6 +637,43 @@
+                 orig_skip_blocks,
+             )
+ 
++            if has_cpu_groups and cache_context.is_cpu_kernel_group(kernel_group_id):
++                # Direct zero-PCIe Host CPU SHM <-> MemoryObj copy.
++                kg_off, kg_sz = cache_context.get_kernel_group_object_slice(
++                    object_group_id, kernel_group_id
++                )
++                kg_shape, kg_dtype = cache_context.get_kernel_group_shape_dtype(
++                    lmcache_chunk_size, kernel_group_id
++                )
++                kv_tensors = cache_context.get_kernel_group_tensors(kernel_group_id)
++                blk_ids_cpu = block_ids_curr_batch.cpu().tolist()
++                states_per_blk = kg_shape[2] // blocks_per_window
++                hidden_dim = kg_shape[3]
++                for chunk_idx, memory_obj in enumerate(memory_object_batch):
++                    mo_kg = (
++                        memory_obj.raw_tensor.view(torch.uint8)[
++                            kg_off : kg_off + kg_sz
++                        ]
++                        .view(kg_dtype)
++                        .view(kg_shape)
++                    )
++                    c_start = chunk_idx * blocks_per_window
++                    c_blks = blk_ids_cpu[c_start : c_start + blocks_per_window]
++                    for b_i, blk_id in enumerate(c_blks):
++                        if chunk_idx == 0 and b_i < recalculated_skip_blocks:
++                            continue
++                        if blk_id < 0:
++                            continue
++                        s0 = b_i * states_per_blk
++                        s1 = s0 + states_per_blk
++                        for l_idx, kv_t in enumerate(kv_tensors):
++                            page = kv_t[blk_id].reshape(states_per_blk, hidden_dim)
++                            if is_h2d:
++                                page.copy_(mo_kg[0, l_idx, s0:s1])
++                            else:
++                                mo_kg[0, l_idx, s0:s1].copy_(page)
++                continue
++
+             # Launch kernel
+             group_kv_pointers = cache_context.get_kernel_group_kv_pointers(
+                 kernel_group_id
+@@ -634,13 +701,29 @@
+ 
+         # For D2H, copy from GPU tmp buffers to CPU after the kernel launch
+         if not is_h2d:
+-            for chunk_idx, memory_obj in enumerate(memory_object_batch):
+-                lmcache_memcpy_async_d2h(
+-                    cache_context.get_temp_object_group_buffer(
+-                        chunk_idx, object_group_id
+-                    ),
+-                    memory_obj,
+-                )
++            if has_cpu_groups:
++                for kg_id in kernel_group_ids:
++                    if cache_context.is_cpu_kernel_group(kg_id):
++                        continue
++                    kg_off, kg_sz = cache_context.get_kernel_group_object_slice(
++                        object_group_id, kg_id
++                    )
++                    for chunk_idx, memory_obj in enumerate(memory_object_batch):
++                        src_u8 = cache_context.get_temp_kernel_group_buffer(
++                            chunk_idx, kg_id
++                        ).view(torch.uint8).reshape(-1)
++                        dst_u8 = memory_obj.raw_tensor.view(torch.uint8)[
++                            kg_off : kg_off + kg_sz
++                        ]
++                        dst_u8.copy_(src_u8, non_blocking=True)
++            else:
++                for chunk_idx, memory_obj in enumerate(memory_object_batch):
++                    lmcache_memcpy_async_d2h(
++                        cache_context.get_temp_object_group_buffer(
++                            chunk_idx, object_group_id
++                        ),
++                        memory_obj,
++                    )
+ 
+ 
+ @dataclass
+--- a/lmcache/v1/platform/cache_context.py
++++ b/lmcache/v1/platform/cache_context.py
+@@ -65,6 +65,11 @@
+         if device_type is None:
+             device_type = w.to_tensor().device.type
+         device_types.add(device_type)
++    if device_types == {"cuda", "cpu"}:
++        # Mixed GPU + Host-SHM KV caches (e.g., DeepSeek-V4.1 Host KV Offload):
++        # GPUCacheContext dispatches GPU kernel groups via CUDA and CPU-SHM
++        # kernel groups via direct zero-PCIe host memcpy.
++        return "cuda"
+     if len(device_types) != 1:
+         raise ValueError(
+             "create_cache_context requires all kv_caches to share one "
+--- a/lmcache/v1/platform/cpu/shm.py
++++ b/lmcache/v1/platform/cpu/shm.py
+@@ -44,6 +44,7 @@
+     "CpuShmTensorWrapper",
+     "inject_stale_cache_entry_for_test",
+     "migrate_to_shm_and_wrap",
++    "register_external_shm_storage",
+     "shm_create_readwrite",
+     "shm_map_readwrite",
+     "shm_munmap",
+@@ -417,6 +418,31 @@
+     return CpuShmTensorWrapper(tensor, shm_name, segment_nbytes=segment_nbytes)
+ 
+ 
++def register_external_shm_storage(
++    tensor: torch.Tensor,
++    shm_name: str,
++    segment_nbytes: int | None = None,
++) -> None:
++    """Register a CPU tensor whose storage is already backed by an externally
++    owned POSIX SHM segment (e.g., DeepSeek-V4.1 SharedHostKVPool in `/dev/shm`).
++
++    Subsequent calls to :func:`migrate_to_shm_and_wrap` on ``tensor`` or any
++    view sharing its ``UntypedStorage`` will wrap the existing SHM mapping
++    zero-copy without migrating, copying, or unlinking the owner's SHM file.
++    """
++    if tensor.device.type != "cpu":
++        raise ValueError(
++            "register_external_shm_storage requires a CPU tensor, got %s"
++            % tensor.device
++        )
++    storage = tensor.untyped_storage()
++    nbytes = storage.nbytes() if segment_nbytes is None else int(segment_nbytes)
++    norm_name = shm_name if shm_name.startswith("/") else "/" + shm_name
++    ref = weakref.ref(storage)
++    with _CPU_SHM_LOCK:
++        _CPU_SHM_SEGMENTS[id(storage)] = (ref, ref, norm_name, nbytes)
++
++
+ def inject_stale_cache_entry_for_test(
+     tensor: torch.Tensor,
+     dead_ref: "weakref.ReferenceType[object]",
+--- a/lmcache/v1/platform/cuda/cache_context.py
++++ b/lmcache/v1/platform/cuda/cache_context.py
+@@ -396,7 +396,12 @@
+             engine_type,
+             layout_hints,
+         )
+-        self.device_ = get_device(kv_caches_norm)
++        # Support mixed GPU + CPU-SHM KV caches: pick the first non-CPU tensor
++        # as the context's CUDA device.
++        cuda_tensors = [
++            t for t in kv_caches_norm if isinstance(t, torch.Tensor) and t.device.type != "cpu"
++        ]
++        self.device_ = cuda_tensors[0].device if cuda_tensors else get_device(kv_caches_norm)
+         num_layers_val = len(engine_kv_formats)
+ 
+         kv_layer_groups_manager = KVLayerGroupsManager(
+@@ -429,11 +434,25 @@
+         )
+ 
+         self.group_kv_pointers_: list[torch.Tensor] = []
++        self._cpu_kernel_groups: set[int] = set()
+         for idx, group in enumerate(self.kv_layer_groups_manager_.kernel_groups):
+-            ptrs = get_group_data_ptrs(
+-                self.kv_caches_, self.get_engine_kv_format(idx), group.layer_indices
+-            )
+-            self.group_kv_pointers_.append(list_to_gpu_tensor(ptrs, self.device_))
++            first_t = self.kv_caches_[group.layer_indices[0]]
++            if isinstance(first_t, torch.Tensor) and first_t.device.type == "cpu":
++                self._cpu_kernel_groups.add(idx)
++                self.group_kv_pointers_.append(
++                    torch.empty(0, dtype=torch.long, device=self.device_)
++                )
++            else:
++                ptrs = get_group_data_ptrs(
++                    self.kv_caches_, self.get_engine_kv_format(idx), group.layer_indices
++                )
++                self.group_kv_pointers_.append(list_to_gpu_tensor(ptrs, self.device_))
++
++        self._cpu_object_groups: set[int] = {
++            og_idx
++            for og_idx, og in enumerate(self.kv_layer_groups_manager_.object_groups)
++            if any(kg_idx in self._cpu_kernel_groups for kg_idx in og.kernel_group_indices)
++        }
+ 
+         # Temporary GPU buffer for transfers — a single flat uint8 buffer
+         self._temp_buffer = _TempGPUBuffer(
+@@ -503,6 +522,28 @@
+     def cupy_stream(self) -> "cupy.cuda.Stream":
+         return self.cupy_stream_
+ 
++    def is_cpu_kernel_group(self, kernel_group_idx: int) -> bool:
++        """Whether all KV tensors in *kernel_group_idx* live in Host CPU SHM."""
++        return kernel_group_idx in self._cpu_kernel_groups
++
++    def object_group_has_cpu_kernel_groups(self, object_group_idx: int) -> bool:
++        """Whether *object_group_idx* contains any Host CPU SHM kernel group."""
++        return object_group_idx in self._cpu_object_groups
++
++    def get_kernel_group_object_slice(
++        self, object_group_idx: int, kernel_group_idx: int
++    ) -> tuple[int, int]:
++        """Byte ``(offset, size)`` of *kernel_group_idx* inside one chunk's
++        serialized object buffer for *object_group_idx*."""
++        og_off, _ = self._temp_buffer._offset_map_object_group_only[(0, object_group_idx)]
++        kg_off, kg_sz = self._temp_buffer._offset_map[(0, object_group_idx, kernel_group_idx)]
++        return (kg_off - og_off, kg_sz)
++
++    def get_kernel_group_tensors(self, kernel_group_idx: int) -> list[torch.Tensor]:
++        """Return the per-layer KV tensors belonging to *kernel_group_idx*."""
++        group = self.kv_layer_groups_manager_.kernel_groups[kernel_group_idx]
++        return [self.kv_caches_[i] for i in group.layer_indices]
++
+     def get_kernel_group_kv_pointers(self, kernel_group_idx: int) -> torch.Tensor:
+         """Returns the pre-computed GPU tensor of KV cache pointers for the
+         given kernel group index.
+--- a/lmcache/v1/multiprocess/transfer_context/worker_transfer.py
++++ b/lmcache/v1/multiprocess/transfer_context/worker_transfer.py
+@@ -193,7 +193,15 @@
+     """
+     if not kv_caches:
+         raise ValueError("LMCache-driven transfer requires at least one KV cache")
+-    return get_device(next(iter(kv_caches.values())))
++    first = None
++    for tensor in kv_caches.values():
++        dev = get_device(tensor)
++        if first is None:
++            first = dev
++        if dev.type != "cpu":
++            return dev
++    assert first is not None
++    return first
+ 
+ 
+ class TransferContext(ABC):
+@@ -906,10 +914,14 @@
+         raise ValueError("kv_caches is empty")
+     device_types = {get_device(v).type for v in kv_caches.values()}
+     if len(device_types) != 1:
+-        raise ValueError(
+-            f"All KV cache tensors must share one device type, got {device_types}"
+-        )
+-    device_type = next(iter(device_types))
++        if device_types == {"cuda", "cpu"}:
++            device_type = "cuda"
++        else:
++            raise ValueError(
++                f"All KV cache tensors must share one device type, got {device_types}"
++            )
++    else:
++        device_type = next(iter(device_types))
+     resolved_mode = _resolve_mode(mode)
+     logger.info(
+         "Creating transfer context (device_type=%s, mode=%s)",

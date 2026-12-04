@@ -79,19 +79,26 @@ validate_vllm_tree() {
     "$src/vllm/v1/core/sched/dsv41_prefill_sched.py" \
     "$src/vllm/models/deepseek_v41/common/engram.py" \
     "$src/vllm/models/deepseek_v41/attention.py" \
+    "$src/vllm/models/deepseek_v41/compressor.py" \
     "$src/vllm/models/deepseek_v41/nvidia/model.py" \
     "$src/vllm/models/deepseek_v41/nvidia/vl_model.py" \
     "$src/vllm/models/deepseek_v41/nvidia/dspark.py" \
     "$src/vllm/models/deepseek_v41/nvidia/model_state.py" \
     "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py" \
+    "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/attention.py" \
     "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/columns.py" \
+    "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_connector.py" \
+    "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py" \
+    "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer_metadata.py" \
     "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/markov_symm.py" \
     "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer.py" \
     "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mqa_logits.py" \
+    "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/quantize.py" \
     "$src/vllm/model_executor/kernels/linear/mxfp8/dsv41_dense_mxfp8.py" \
     "$src/vllm/model_executor/layers/fused_moe/dsv4_mxfp4_decode.py" \
     "$src/vllm/model_executor/layers/fused_moe/moe_prefill.py" \
     "$src/vllm/v1/attention/ops/dsv41_thin_woa.py" \
+    "$src/vllm/v1/core/kv_cache_utils.py" \
     "$src/vllm/v1/core/sched/dsv41_fixed_policy.py" \
     "$src/vllm/v1/core/sched/dsv41_measured_policy.py" \
     "$src/vllm/v1/core/sched/scheduler.py" \
