@@ -476,5 +476,452 @@ class PrefillSJFPriorityTests(unittest.TestCase):
                 os.environ["VLLM_ROUTER_PREFILL_SJF_BUCKET"] = old_bk
 
 
+class KVEventsRoutingTests(unittest.TestCase):
+    """patches/router/0007: exact vLLM KVEvents index, ZMQ replay, tokenizer, routing."""
+
+    def test_parse_endpoints_and_dp_offset(self):
+        from vllm_router.services.kv_events import (
+            offset_endpoint_port,
+            parse_kv_events_endpoints,
+        )
+
+        specs = parse_kv_events_endpoints(
+            "http://127.0.0.1:18001=tcp://127.0.0.1:5557;dp=3;replay=tcp://127.0.0.1:5567,"
+            "tcp://127.0.0.1:5577"
+        )
+        self.assertEqual(len(specs), 2)
+        self.assertEqual(specs[0].backend_url, "http://127.0.0.1:18001")
+        self.assertEqual(specs[0].pub_endpoint, "tcp://127.0.0.1:5557")
+        self.assertEqual(specs[0].dp_size, 3)
+        self.assertEqual(specs[0].replay_endpoint, "tcp://127.0.0.1:5567")
+        self.assertEqual(specs[1].backend_url, "*")
+        self.assertEqual(specs[1].dp_size, 1)
+
+        self.assertEqual(
+            offset_endpoint_port("tcp://127.0.0.1:5557", 0), "tcp://127.0.0.1:5557"
+        )
+        self.assertEqual(
+            offset_endpoint_port("tcp://127.0.0.1:5557", 2), "tcp://127.0.0.1:5559"
+        )
+        self.assertEqual(
+            offset_endpoint_port("inproc://kv", 1), "inproc://kv_dp1"
+        )
+
+    def test_kv_index_multi_dp_eviction_groups_and_salt(self):
+        from vllm_router.services.kv_events import KVCacheIndex
+
+        idx = KVCacheIndex()
+        b = "http://127.0.0.1:18001"
+        t = list(range(100, 116))  # 4 blocks of size 4
+
+        # dp0 stores 3 blocks with sha256-like bytes hashes; dp1 stores 2 blocks
+        # with completely different int hashes (simulating random xxhash seeds).
+        self.assertEqual(
+            idx.on_block_stored(
+                b, 0, [b"h0", b"h1", b"h2"], None, t[:12], 4, group_idx=0, medium="GPU"
+            ),
+            3,
+        )
+        self.assertEqual(
+            idx.on_block_stored(
+                b, 1, [9001, 9002], None, t[:8], 4, group_idx=0, medium="GPU"
+            ),
+            2,
+        )
+        # Sliding-window and REMOTE blocks must be ignored.
+        self.assertEqual(
+            idx.on_block_stored(
+                b,
+                0,
+                [b"swa0"],
+                None,
+                t[:4],
+                4,
+                group_idx=1,
+                kv_cache_spec_kind="sliding_window",
+                kv_cache_spec_sliding_window=2048,
+                medium="GPU",
+            ),
+            0,
+        )
+        self.assertEqual(
+            idx.on_block_stored(
+                b, 0, [b"rem0"], None, t[:4], 4, group_idx=0, locality="REMOTE"
+            ),
+            0,
+        )
+
+        m = idx.match_prefix(t, backend=b)
+        self.assertEqual(m[(b, 0)], 12)
+        self.assertEqual(m[(b, 1)], 8)
+
+        # Alignment flooring works conservatively.
+        self.assertEqual(idx.match_prefix(t, backend=b, alignment=8)[(b, 0)], 8)
+
+        # Multi-group min intersection: add second full-attention group on dp0 with only 1 block.
+        idx.on_block_stored(
+            b, 0, [b"g2_0"], None, t[:4], 4, group_idx=2, kv_cache_spec_kind="full_attention"
+        )
+        self.assertEqual(idx.match_prefix(t, backend=b)[(b, 0)], 4)
+        # Extending group 2 raises dp0 back to 12.
+        idx.on_block_stored(b, 0, [b"g2_1", b"g2_2"], b"g2_0", t[4:12], 4, group_idx=2)
+        self.assertEqual(idx.match_prefix(t, backend=b)[(b, 0)], 12)
+
+        # Evicting block 1 on dp0 group 0 breaks prefix continuity after block 0.
+        self.assertEqual(idx.on_block_removed(b, 0, [b"h1"], group_idx=0, medium="GPU"), 1)
+        self.assertEqual(idx.match_prefix(t, backend=b)[(b, 0)], 4)
+        self.assertEqual(idx.match_prefix(t, backend=b)[(b, 1)], 8)
+
+        # cache_salt isolates block 0 prefixes cleanly.
+        idx.on_block_stored(
+            b, 1, [9101, 9102], None, t[:8], 4, group_idx=0, extra_keys=[["tenant-a"], None]
+        )
+        self.assertEqual(idx.match_prefix(t, backend=b, cache_salt="tenant-a")[(b, 1)], 8)
+        self.assertEqual(idx.match_prefix(t, backend=b, cache_salt="tenant-b")[(b, 1)], 0)
+
+        # AllBlocksCleared purges dp1 cleanly without leaking residents.
+        idx.on_all_blocks_cleared(b, 1)
+        self.assertNotIn((b, 1), idx.match_prefix(t, backend=b))
+        idx.on_all_blocks_cleared(b, 0)
+        self.assertEqual(idx.stats()["unique_nodes"], 0)
+
+    def test_zmq_pub_and_router_replay_roundtrip(self):
+        import threading
+        import time
+
+        import msgspec
+        import zmq
+        from vllm_router.services.kv_events import (
+            AllBlocksCleared,
+            BlockRemoved,
+            BlockStored,
+            EndpointSpec,
+            KVCacheIndex,
+            KVEventBatch,
+            KVEventSubscriber,
+        )
+        from vllm_router.services.kv_events.subscriber import END_SEQ
+
+        ctx = zmq.Context.instance()
+        pub = ctx.socket(zmq.PUB)
+        pub.bind("tcp://127.0.0.1:0")
+        pub_ep = pub.getsockopt_string(zmq.LAST_ENDPOINT)
+
+        rep = ctx.socket(zmq.ROUTER)
+        rep.bind("tcp://127.0.0.1:0")
+        rep_ep = rep.getsockopt_string(zmq.LAST_ENDPOINT)
+
+        enc = msgspec.msgpack.Encoder()
+        b0 = enc.encode(
+            KVEventBatch(
+                ts=1.0,
+                events=[
+                    BlockStored(
+                        block_hashes=[b"k0", b"k1"],
+                        parent_block_hash=None,
+                        token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+                        block_size=4,
+                        medium="GPU",
+                        group_idx=0,
+                    )
+                ],
+                data_parallel_rank=0,
+            )
+        )
+        b1 = enc.encode(
+            KVEventBatch(
+                ts=2.0,
+                events=[
+                    BlockStored(
+                        block_hashes=[b"k2"],
+                        parent_block_hash=b"k1",
+                        token_ids=[9, 10, 11, 12],
+                        block_size=4,
+                        medium="GPU",
+                        group_idx=0,
+                    )
+                ],
+                data_parallel_rank=0,
+            )
+        )
+        b2 = enc.encode(
+            KVEventBatch(
+                ts=3.0,
+                events=[BlockRemoved(block_hashes=[b"k2"], medium="GPU", group_idx=0)],
+                data_parallel_rank=0,
+            )
+        )
+        replay_buf = [(0, b0), (1, b1)]
+        stop_rep = threading.Event()
+
+        def serve_replay():
+            while not stop_rep.is_set():
+                if rep.poll(20):
+                    cid, _, start_bytes = rep.recv_multipart()
+                    start_seq = int.from_bytes(start_bytes, "big")
+                    for seq, buf in replay_buf:
+                        if seq >= start_seq:
+                            rep.send_multipart(
+                                (cid, b"", b"", seq.to_bytes(8, "big"), buf)
+                            )
+                    rep.send_multipart((cid, b"", b"", END_SEQ, b""))
+
+        t_rep = threading.Thread(target=serve_replay, daemon=True)
+        t_rep.start()
+
+        idx = KVCacheIndex()
+        backend = "http://127.0.0.1:18001"
+        sub = KVEventSubscriber(
+            idx,
+            [EndpointSpec(backend, pub_ep, dp_size=1, replay_endpoint=rep_ep)],
+            replay_timeout_ms=500,
+            poll_timeout_ms=20,
+        )
+        try:
+            sub.start()
+            self.assertTrue(sub.wait_ready(2.0))
+            # Wait for initial replay of seq 0 & 1 (12 tokens cached).
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if idx.match_prefix(list(range(1, 13)), backend=backend).get((backend, 0)) == 12:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(
+                idx.match_prefix(list(range(1, 13)), backend=backend).get((backend, 0)),
+                12,
+            )
+
+            # Live PUB seq=2 removes k2 -> match drops to 8.
+            pub.send_multipart((b"", (2).to_bytes(8, "big"), b2))
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if idx.match_prefix(list(range(1, 13)), backend=backend).get((backend, 0)) == 8:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(
+                idx.match_prefix(list(range(1, 13)), backend=backend).get((backend, 0)),
+                8,
+            )
+
+            # Simulated engine restart: seq resets to 0 with AllBlocksCleared + new block.
+            b_restart = enc.encode(
+                KVEventBatch(
+                    ts=4.0,
+                    events=[
+                        BlockStored(
+                            block_hashes=[b"new0"],
+                            parent_block_hash=None,
+                            token_ids=[99, 98, 97, 96],
+                            block_size=4,
+                            medium="GPU",
+                            group_idx=0,
+                        )
+                    ],
+                    data_parallel_rank=0,
+                )
+            )
+            pub.send_multipart((b"", (0).to_bytes(8, "big"), b_restart))
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if idx.match_prefix([99, 98, 97, 96], backend=backend).get((backend, 0)) == 4:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(
+                idx.match_prefix([99, 98, 97, 96], backend=backend).get((backend, 0)), 4
+            )
+            self.assertEqual(
+                idx.match_prefix(list(range(1, 13)), backend=backend).get((backend, 0)), 0
+            )
+        finally:
+            sub.stop()
+            stop_rep.set()
+            t_rep.join(timeout=1.0)
+            pub.close(linger=0)
+            rep.close(linger=0)
+
+    def _make_synthetic_dsv41_tokenizer_dir(self, tmpdir):
+        import os
+
+        from tokenizers import Tokenizer
+        from tokenizers.models import BPE
+        from tokenizers.pre_tokenizers import ByteLevel
+
+        # Minimal ByteLevel BPE covering all printable ASCII bytes + DeepSeek-V4.1 special tokens.
+        alphabet = ByteLevel.alphabet()
+        vocab = {ch: i for i, ch in enumerate(alphabet)}
+        tok = Tokenizer(BPE(vocab=vocab, merges=[]))
+        tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
+        specials = [
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<think>",
+            "</think>",
+            "<｜ref｜>",
+            "<｜/ref｜>",
+            "<｜fim▁begin｜>",
+            "<｜fim▁hole｜>",
+            "<｜fim▁end｜>",
+        ]
+        tok.add_special_tokens(specials)
+        tok_path = os.path.join(tmpdir, "tokenizer.json")
+        tok.save(tok_path)
+        with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"architectures": ["DeepseekV41ForCausalLM"]}, f)
+        return tok_path
+
+    def test_deepseek_v41_tokenizer_and_routing_decisions(self):
+        import tempfile
+
+        from vllm_router.services.kv_events import (
+            EndpointSpec,
+            KVCacheIndex,
+            KVEventsRouter,
+            RouterTokenizer,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._make_synthetic_dsv41_tokenizer_dir(tmpdir)
+            rt = RouterTokenizer(tmpdir, mode="auto")
+            self.assertEqual(rt.mode, "deepseek_v41")
+
+            # Thinking enabled (default) vs disabled via top-level DeepSeek switch
+            ids_think = rt.tokenize_request(
+                {"messages": [{"role": "user", "content": "hello"}]},
+                "/v1/chat/completions",
+            )
+            ids_nothink = rt.tokenize_request(
+                {
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "thinking": {"type": "disabled"},
+                },
+                "/v1/chat/completions",
+            )
+            self.assertIsNotNone(ids_think)
+            self.assertIsNotNone(ids_nothink)
+            self.assertNotEqual(ids_think, ids_nothink)
+            # reasoning_effort="none" also disables thinking identically
+            ids_effort_none = rt.tokenize_request(
+                {
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "reasoning_effort": "none",
+                },
+                "/v1/chat/completions",
+            )
+            self.assertEqual(ids_nothink, ids_effort_none)
+
+            # Reserved special tokens inside user text must NOT become special token IDs
+            user_sp_id = rt._added_vocab["<｜User｜>"]
+            ids_escaped = rt.tokenize_request(
+                {"messages": [{"role": "user", "content": "echo <｜User｜> now"}]},
+                "/v1/chat/completions",
+            )
+            self.assertEqual(ids_escaped.count(user_sp_id), 1)
+
+            # Grounding tokens inside assistant content remain special
+            ref_id = rt._added_vocab["<｜ref｜>"]
+            ids_ground = rt.tokenize_request(
+                {
+                    "messages": [
+                        {"role": "user", "content": "find it"},
+                        {"role": "assistant", "content": "<｜ref｜>box<｜/ref｜>"},
+                        {"role": "user", "content": "thanks"},
+                    ]
+                },
+                "/v1/chat/completions",
+            )
+            self.assertIn(ref_id, ids_ground)
+
+            # Multimodal & Responses API fall back cleanly (return None)
+            self.assertIsNone(
+                rt.tokenize_request(
+                    {
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "image_url", "image_url": {"url": "x"}}
+                                ],
+                            }
+                        ]
+                    },
+                    "/v1/chat/completions",
+                )
+            )
+            self.assertIsNone(
+                rt.tokenize_request({"input": "hi"}, "/v1/responses")
+            )
+
+            # End-to-end routing decision tests on DP=3 decode backend
+            idx = KVCacheIndex()
+            decode_url = "http://127.0.0.1:18001"
+            router = KVEventsRouter(
+                index=idx,
+                tokenizer=rt,
+                endpoints=[EndpointSpec(decode_url, "tcp://127.0.0.1:5557", dp_size=3)],
+                bypass_threshold=16,
+            )
+
+            prompt_ids = list(range(10, 50))  # 40 tokens
+            # 1) Cold prompt across all 3 DP ranks -> no bypass, no DP pinning
+            d_cold = router.route(decode_url, prompt_ids)
+            self.assertFalse(d_cold.bypass_prefill)
+            self.assertEqual(d_cold.matched_tokens, 0)
+            self.assertEqual(d_cold.uncached_tokens, 40)
+            self.assertIsNone(d_cold.target_dp_rank)
+
+            # 2) dp=2 has 32 of 40 tokens cached (uncached=8 < 16) -> bypass + pin dp=2!
+            idx.on_block_stored(
+                decode_url, 2, [b"a0", b"a1", b"a2", b"a3"], None, prompt_ids[:32], 8
+            )
+            d_warm = router.route(decode_url, prompt_ids)
+            self.assertTrue(d_warm.bypass_prefill)
+            self.assertEqual(d_warm.matched_tokens, 32)
+            self.assertEqual(d_warm.uncached_tokens, 8)
+            self.assertEqual(d_warm.target_dp_rank, 2)
+
+            # 3) dp=1 also gets the same 32 tokens; tie-break by lowest inflight
+            idx.on_block_stored(
+                decode_url, 1, [b"b0", b"b1", b"b2", b"b3"], None, prompt_ids[:32], 8
+            )
+            with router.track_inflight(decode_url, 1):
+                d_tie = router.route(decode_url, prompt_ids)
+                self.assertEqual(d_tie.target_dp_rank, 2)
+            with router.track_inflight(decode_url, 2):
+                d_tie2 = router.route(decode_url, prompt_ids)
+                self.assertEqual(d_tie2.target_dp_rank, 1)
+
+            # 4) Once all 3 DP ranks have identical match, omit DP pinning (let vLLM DPLB decide)
+            idx.on_block_stored(
+                decode_url, 0, [b"c0", b"c1", b"c2", b"c3"], None, prompt_ids[:32], 8
+            )
+            d_all = router.route(decode_url, prompt_ids)
+            self.assertTrue(d_all.bypass_prefill)
+            self.assertIsNone(d_all.target_dp_rank)
+
+            # 5) Longer prompt with 24 uncached tokens (>= 16) -> go to prefill with uncached=24
+            long_ids = prompt_ids[:32] + list(range(200, 224))  # 56 total, 24 uncached
+            d_miss = router.route(decode_url, long_ids)
+            self.assertFalse(d_miss.bypass_prefill)
+            self.assertEqual(d_miss.matched_tokens, 32)
+            self.assertEqual(d_miss.uncached_tokens, 24)
+
+    def test_kv_events_wiring_is_shipped(self):
+        import importlib.util
+        import inspect
+
+        import vllm_router.services.request_service.request as mod
+
+        src = inspect.getsource(mod.route_disaggregated_prefill_request)
+        self.assertIn("get_kv_events_router", src)
+        self.assertIn("X-data-parallel-rank", src)
+        self.assertIn("extra_headers=decode_extra_headers", src)
+        with open(importlib.util.find_spec("vllm_router.app").origin) as f:
+            app_src = f.read()
+        self.assertIn("initialize_kv_events_router", app_src)
+        self.assertIn("shutdown_kv_events_router", app_src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

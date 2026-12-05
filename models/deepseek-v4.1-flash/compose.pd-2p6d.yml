@@ -150,6 +150,7 @@ services:
       - --kv-cache-dtype=auto
       - --kv-cache-memory=${DSV41_DECODE_KV_CACHE_MEMORY:-10000000000}
       - --prefix-cache-retention-interval=${LMCACHE_CHUNK_SIZE:-1024}
+      - '--kv-events-config={"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:${DSV41_DECODE_KV_EVENTS_PORT:-5557}","replay_endpoint":"tcp://*:${DSV41_DECODE_KV_EVENTS_REPLAY_PORT:-5567}"}'
       - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_port":14579,"kv_connector_extra_config":{"lmcache.mp.host":"127.0.0.1","lmcache.mp.port":${LMCACHE_PORT:-5556}}}'
       - '--compilation-config={"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":384}'
       - --enable-prefix-caching
@@ -279,7 +280,13 @@ services:
       # Assign token-length-bucketed SJF priority on prefill hop (matches --scheduling-policy=priority).
       VLLM_ROUTER_PREFILL_SJF: "${VLLM_ROUTER_PREFILL_SJF:-1}"
       VLLM_ROUTER_PREFILL_SJF_BUCKET: "${VLLM_ROUTER_PREFILL_SJF_BUCKET:-1024}"
+      # Exact KVEvents-aware routing (DP=3: ports 5557..5559, replay 5567..5569) & prefill bypass.
+      VLLM_ROUTER_KV_EVENTS_ENDPOINTS: "${VLLM_ROUTER_KV_EVENTS_ENDPOINTS:-http://127.0.0.1:${DSV41_DECODE_PORT:-18001}=tcp://127.0.0.1:${DSV41_DECODE_KV_EVENTS_PORT:-5557};dp=3;replay=tcp://127.0.0.1:${DSV41_DECODE_KV_EVENTS_REPLAY_PORT:-5567}}"
+      VLLM_ROUTER_TOKENIZER_PATH: "${VLLM_ROUTER_TOKENIZER_PATH:-/models/${DSV41_MODEL_DIR:-DeepSeek-V4.1-Flash-1017}}"
+      VLLM_ROUTER_KV_BYPASS_THRESHOLD: "${VLLM_ROUTER_KV_BYPASS_THRESHOLD:-${LMCACHE_CHUNK_SIZE:-1024}}"
       PYTHONUNBUFFERED: "1"
+    volumes:
+      - ${MODEL_ROOT:-/root/app/models}:/models:ro
     command:
       - --service-discovery=static
       - --static-backends=http://127.0.0.1:${DSV41_PREFILL_PORT:-18002},http://127.0.0.1:${DSV41_DECODE_PORT:-18001}

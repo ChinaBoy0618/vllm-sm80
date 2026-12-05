@@ -62,9 +62,11 @@ FROM $ROUTER_BASE_IMAGE
 USER root
 ENV PIP_INDEX_URL=$ROUTER_PIP_INDEX_URL \\
     SETUPTOOLS_SCM_PRETEND_VERSION=${ROUTER_VERSION#vllm-stack-} \\
+    TOKENIZERS_PARALLELISM=false \\
     PYTHONUNBUFFERED=1
 COPY router.tar.gz /tmp/router.tar.gz
 RUN pip install -q --disable-pip-version-check /tmp/router.tar.gz \\
+    pyzmq msgspec tokenizers regex \\
  && rm -f /tmp/router.tar.gz
 COPY src/vllm_router/ /usr/local/lib/python3.12/site-packages/vllm_router/
 COPY test-router-patches.py /tmp/

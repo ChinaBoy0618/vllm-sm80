@@ -1,0 +1,2734 @@
+From: canoziia <canoziia@users.noreply.github.com>
+Subject: [PATCH] router: exact vLLM KVEvents-aware routing and prefill bypass
+
+Subscribe to vLLM native ZMQ KVEvents (BlockStored / BlockRemoved /
+AllBlocksCleared with optional ROUTER replay) from Decode engines, maintain
+a hash-algorithm-independent per-(backend, dp_rank) exact prefix-cache index,
+and tokenize incoming requests in-process via Rust `tokenizers` + the exact
+DeepSeek-V4.1 prompt encoder (no torch/transformers required).
+
+When enabled (`VLLM_ROUTER_KV_EVENTS_ENDPOINTS` and `VLLM_ROUTER_TOKENIZER_PATH`
+both set):
+  1. Bypass the Prefill hop completely when `uncached_tokens <
+     VLLM_ROUTER_KV_BYPASS_THRESHOLD` (defaults to `VLLM_ROUTER_MIN_PREFILL_TOKENS`
+     or 1024), eliminating redundant Prefill hops and LMCache round-trips on
+     warm multi-turn conversations.
+  2. On Prefill misses, feed `uncached_tokens` (instead of total prompt length)
+     into SJF priority (`0006`) for cache-aware scheduling.
+  3. On DP > 1 Decode deployments, pin `X-data-parallel-rank` when cache
+     locality strictly differentiates DP ranks (breaking subset ties by lowest
+     in-flight count), and omit the header when all ranks tie so vLLM native
+     DPLB balances load evenly.
+  4. Export Prometheus metrics on `/metrics` (`vllm_router_kv_cached_blocks`,
+     `vllm_router_kv_events_received_total`, `vllm_router_kv_routing_decisions_total`,
+     `vllm_router_kv_matched_tokens_total`, `vllm_router_kv_uncached_tokens_total`,
+     `vllm_router_kv_tokenize_seconds`).
+
+Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
+`VLLM_ROUTER_TOKENIZER_PATH` is unset.
+
+--- a/vllm_router/app.py
++++ b/vllm_router/app.py
+@@ -46,6 +46,10 @@
+ from vllm_router.services.batch_service import initialize_batch_processor
+ from vllm_router.services.callbacks_service.callbacks import configure_custom_callbacks
+ from vllm_router.services.files_service import initialize_storage
++from vllm_router.services.kv_events import (
++    initialize_kv_events_router,
++    shutdown_kv_events_router,
++)
+ from vllm_router.services.request_service.rewriter import (
+     get_request_rewriter,
+ )
+@@ -126,7 +130,11 @@
+         logger.info("Validating external provider models against live provider APIs")
+         await app.state.external_provider_registry.validate_models()
+ 
++    # Optional KVEvents-aware routing subscriber (opt-in via env vars).
++    initialize_kv_events_router()
++
+     yield
++    shutdown_kv_events_router()
+     await app.state.aiohttp_client_wrapper.stop()
+ 
+     # Close the threaded-components
+--- a/vllm_router/services/kv_events/deepseek_v41_encoding.py
++++ b/vllm_router/services/kv_events/deepseek_v41_encoding.py
+@@ -0,0 +1,700 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# ruff: noqa
++
++"""Text encoding adapted from the DeepSeek V4.1 reference encoder.
++
++Differences from the reference:
++- `developer` messages are supported and render as user turns.
++- Images arrive as placeholders; deepseek_v41.py flattens content first.
++- A system message's `updated_tools` renders as deepseek-recipe's
++  "### Updated Tool Schemas" (tool search results).
++
++Message normalization and serving controls live in deepseek_v41.py.
++"""
++
++import copy
++import json
++from typing import Any, Dict, List, Optional, Tuple, Union
++
++bos_token: str = "<｜begin▁of▁sentence｜>"
++eos_token: str = "<｜end▁of▁sentence｜>"
++thinking_start_token: str = "<think>"
++thinking_end_token: str = "</think>"
++dsml_token: str = "｜DSML｜"
++
++USER_SP_TOKEN = "<｜User｜>"
++ASSISTANT_SP_TOKEN = "<｜Assistant｜>"
++LATEST_REMINDER_SP_TOKEN = "<｜latest_reminder｜>"
++IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
++
++DS_TASK_SP_TOKENS = {
++    "action": "<｜action｜>",
++    "query": "<｜query｜>",
++    "authority": "<｜authority｜>",
++    "domain": "<｜domain｜>",
++    "title": "<｜title｜>",
++    "read_url": "<｜read_url｜>",
++}
++VALID_TASKS = set(DS_TASK_SP_TOKENS.keys())
++
++system_msg_template: str = "{content}"
++user_msg_template: str = "{content}"
++latest_reminder_msg_template: str = "{content}"
++assistant_msg_template: str = "{reasoning}{content}{tool_calls}" + eos_token
++assistant_msg_wo_eos_template: str = "{reasoning}{content}{tool_calls}"
++thinking_template: str = "{reasoning_content}"
++
++response_format_template: str = (
++    "## Response Format:\n\n"
++    "You MUST strictly adhere to the following schema to reply:\n{schema}"
++)
++tool_output_template: str = "<tool_result>{content}</tool_result>"
++
++
++def to_json(value: Any) -> str:
++    """Serialize a value to JSON string."""
++    try:
++        return json.dumps(value, ensure_ascii=False)
++    except:
++        return json.dumps(value, ensure_ascii=True)
++
++
++def tools_from_openai_format(tools):
++    """Extract function definitions with namespace-qualified names."""
++    functions = []
++    for tool in tools:
++        function = dict(tool["function"])
++        if tool.get("namespace") is not None:
++            function["namespace"] = tool["namespace"]
++        function["name"] = _tool_name_for_encoding(function)
++        namespace = function.pop("namespace", None)
++        if isinstance(namespace, dict) and namespace.get("description"):
++            function["description"] = (
++                namespace["description"] + "\n" + (function.get("description") or "")
++            )
++        functions.append(function)
++    return functions
++
++
++def _split_tool_name(
++    name: str, namespace: Optional[str] = None
++) -> Tuple[Optional[str], str]:
++    """Split a qualified name and validate any explicit namespace."""
++    prefix, separator, bare_name = name.partition("::")
++    if separator:
++        assert namespace in (None, prefix), (
++            f"Conflicting tool namespaces: {namespace} != {prefix}"
++        )
++        namespace, name = prefix, bare_name
++    assert "::" not in name, f"Tool name must not contain '::': {name}"
++    assert namespace is None or "::" not in namespace, (
++        f"Tool namespace must not contain '::': {namespace}"
++    )
++    return namespace, name
++
++
++def _tool_name_for_encoding(tool: Dict[str, Any]) -> str:
++    namespace = tool.get("namespace")
++    if isinstance(namespace, dict):
++        namespace = namespace["name"]
++    namespace, name = _split_tool_name(tool["name"], namespace)
++    return name if namespace is None else f"{namespace}::{name}"
++
++
++def tool_calls_from_openai_format(tool_calls):
++    """Convert OpenAI-format tool calls to internal format."""
++    calls = []
++    for tool_call in tool_calls:
++        function = tool_call["function"]
++        namespace, name = _split_tool_name(
++            function["name"],
++            tool_call.get("namespace") or function.get("namespace"),
++        )
++        call = {"name": name, "arguments": function["arguments"]}
++        if namespace is not None:
++            call["namespace"] = namespace
++        calls.append(call)
++    return calls
++
++
++def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
++    """
++    Merge tool messages into the preceding user message using content_blocks format.
++
++    DeepSeek-V4.1 does not have a standalone "tool" role; instead, tool results
++    are encoded as <tool_result> blocks within user messages.
++    """
++    merged: List[Dict[str, Any]] = []
++
++    for msg in messages:
++        msg = copy.deepcopy(msg)
++        role = msg.get("role")
++
++        if role == "tool":
++            # Convert tool message to a user message with tool_result block
++            content = msg.get("content", "")
++            if msg.get("content_blocks") and not isinstance(msg.get("content"), str):
++                content = msg["content_blocks"]
++            tool_block = {
++                "type": "tool_result",
++                "tool_use_id": msg.get("tool_call_id", ""),
++                "content": content,
++                "_image_indices": msg.get("_image_indices", []),
++            }
++            # Merge into previous message if it's already a user (merged tool)
++            if (
++                merged
++                and merged[-1].get("role") == "user"
++                and "content_blocks" in merged[-1]
++            ):
++                merged[-1]["content_blocks"].append(tool_block)
++            else:
++                merged.append(
++                    {
++                        "role": "user",
++                        "content_blocks": [tool_block],
++                    }
++                )
++        elif role == "user":
++            content_blocks = msg.get("content_blocks")
++            if content_blocks is None:
++                content = msg.get("content", "")
++                if isinstance(content, list):
++                    content_blocks = content
++                else:
++                    content_blocks = [
++                        {
++                            "type": "text",
++                            "text": content,
++                            "_image_indices": msg.get("_image_indices", []),
++                        }
++                    ]
++            if (
++                merged
++                and merged[-1].get("role") == "user"
++                and "content_blocks" in merged[-1]
++                and merged[-1].get("task") is None
++            ):
++                merged[-1]["content_blocks"].extend(content_blocks)
++            else:
++                # Preserve structured content and all message-level metadata.
++                new_msg = msg
++                new_msg["content_blocks"] = content_blocks
++                merged.append(new_msg)
++        else:
++            merged.append(msg)
++
++    return merged
++
++
++def sort_tool_results_by_call_order(
++    messages: List[Dict[str, Any]],
++) -> List[Dict[str, Any]]:
++    """
++    Sort tool_result blocks within user messages by the order of tool_calls
++    in the preceding assistant message.
++    """
++    last_tool_call_order: Dict[str, int] = {}
++
++    for msg in messages:
++        role = msg.get("role")
++        if role == "assistant" and msg.get("tool_calls"):
++            last_tool_call_order = {}
++            for idx, tc in enumerate(msg["tool_calls"]):
++                tc_id = tc.get("id") or tc.get("function", {}).get("id", "")
++                if tc_id:
++                    last_tool_call_order[tc_id] = idx
++
++        elif role == "user" and msg.get("content_blocks"):
++            tool_blocks = [
++                b for b in msg["content_blocks"] if b.get("type") == "tool_result"
++            ]
++            if len(tool_blocks) > 1 and last_tool_call_order:
++                sorted_blocks = sorted(
++                    tool_blocks,
++                    key=lambda b: last_tool_call_order.get(b.get("tool_use_id", ""), 0),
++                )
++                sorted_idx = 0
++                new_blocks = []
++                for block in msg["content_blocks"]:
++                    if block.get("type") == "tool_result":
++                        new_blocks.append(sorted_blocks[sorted_idx])
++                        sorted_idx += 1
++                    else:
++                        new_blocks.append(block)
++                msg["content_blocks"] = new_blocks
++
++    return messages
++
++
++SYSTEM_SP_TOKEN = "<｜System｜>"
++
++tool_calls_block_name: str = " calls"
++tool_call_tag_name: str = " invoke"
++tool_parameter_tag_name: str = " parameter"
++tool_call_template: str = '<{dsml_token}{tool_call_tag_name} name="{name}">\n{arguments}\n</{dsml_token}{tool_call_tag_name}>'
++tool_calls_template = (
++    "<{dsml_token}{tc_block_name}>\n{tool_calls}\n</{dsml_token}{tc_block_name}>"
++)
++
++REASONING_EFFORT_TEMPLATE = (
++    "Reasoning Effort: {budget} "
++    "(range 1-100, the higher the value, the more thorough the reasoning)\n\n"
++)
++REASONING_EFFORT_MAPPINGS: Dict[str, int] = {
++    "low": 50,
++    "high": 75,
++    "max": 100,
++}
++
++DEFAULT_REASONING_EFFORT = "high"
++
++
++def render_reasoning_effort(
++    index: int,
++    thinking_mode: str,
++    effort: Union[str, int, None],
++) -> str:
++    """Render the V4.1 numeric reasoning effort prefix (thinking mode, index 0 only)."""
++    if effort is None:
++        effort = DEFAULT_REASONING_EFFORT
++    assert (
++        type(effort) is int and 1 <= effort <= 100
++    ) or effort in REASONING_EFFORT_MAPPINGS, (
++        "Invalid reasoning effort for deepseek_v41: "
++        f"{effort}, should be int within [1,100] or {list(REASONING_EFFORT_MAPPINGS)}"
++    )
++    if type(effort) is str:
++        effort = REASONING_EFFORT_MAPPINGS[effort]
++    if index == 0 and thinking_mode == "thinking":
++        return REASONING_EFFORT_TEMPLATE.format(budget=effort)
++    return ""
++
++
++TOOLS_TEMPLATE = """## Tools
++
++You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "<{dsml_token}{tc_block_name}>" block like the following:
++
++<{dsml_token}{tc_block_name}>
++<{dsml_token}{tool_call_tag_name} name="$TOOL_NAME">
++<{dsml_token}{tool_parameter_tag_name} name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</{dsml_token}{tool_parameter_tag_name}>
++...
++</{dsml_token}{tool_call_tag_name}>
++<{dsml_token}{tool_call_tag_name} name="$TOOL_NAME2">
++...
++</{dsml_token}{tool_call_tag_name}>
++</{dsml_token}{tc_block_name}>
++
++String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.
++
++If thinking_mode is enabled (triggered by {thinking_start_token}), you MUST output your complete reasoning inside {thinking_start_token}...{thinking_end_token} BEFORE any tool calls or final response.
++
++Otherwise, output directly after {thinking_end_token} with tool calls or final response.
++
++### Available Tool Schemas
++
++{tool_schemas}
++
++You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
++"""
++
++
++def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
++    """Render tool schemas into the V4.1 system prompt format."""
++    tools_json = [to_json(t) for t in tools]
++
++    return TOOLS_TEMPLATE.format(
++        tool_schemas="\n".join(tools_json),
++        dsml_token=dsml_token,
++        tc_block_name=tool_calls_block_name,
++        tool_call_tag_name=tool_call_tag_name,
++        tool_parameter_tag_name=tool_parameter_tag_name,
++        thinking_start_token=thinking_start_token,
++        thinking_end_token=thinking_end_token,
++    )
++
++
++def parse_tool_call_arguments(arguments: Any) -> Dict[str, Any]:
++    """Parse tool call arguments into the dict the encoder renders.
++
++    Tolerates JSON strings, including double-encoded ones, and wraps anything
++    that is not an object as {"arguments": <original value>}. The V4.1 tokenizer
++    escapes the keys and strings of the result before rendering, with this same
++    function.
++    """
++    parsed = arguments
++    if not isinstance(parsed, dict):
++        for _ in range(2):
++            if isinstance(parsed, str):
++                try:
++                    parsed = json.loads(parsed)
++                except Exception:
++                    break
++            else:
++                break
++        if not isinstance(parsed, dict):
++            parsed = {"arguments": arguments}
++    return parsed
++
++
++def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
++    """Encode tool call arguments into V4.1 DSML parameter format."""
++    p_dsml_template = (
++        '<{dsml_token}{tool_parameter_tag_name} name="{key}" string="{is_str}">'
++        "{value}</{dsml_token}{tool_parameter_tag_name}>"
++    )
++    P_dsml_strs = []
++
++    arguments = parse_tool_call_arguments(tool_call["arguments"])
++
++    for k, v in arguments.items():
++        P_dsml_strs.append(
++            p_dsml_template.format(
++                dsml_token=dsml_token,
++                tool_parameter_tag_name=tool_parameter_tag_name,
++                key=k,
++                is_str="true" if isinstance(v, str) else "false",
++                value=v if isinstance(v, str) else to_json(v),
++            )
++        )
++
++    return "\n".join(P_dsml_strs)
++
++
++def find_last_user_index(messages: List[Dict[str, Any]]) -> int:
++    """
++    Find the index of the last user/developer message.
++
++    V4.1 supports mid-conversation system messages, which count as user
++    messages for the purposes of the assistant generation header.
++    User messages containing only tool results do not start a new turn.
++    """
++    last_user_index = -1
++    for idx in range(len(messages) - 1, -1, -1):
++        role = messages[idx].get("role")
++        if role in ["user", "developer"] or (role == "system" and idx > 0):
++            content_blocks = messages[idx].get("content_blocks")
++            if content_blocks and not any(
++                block.get("type") in ("text", "image", "image_url")
++                for block in content_blocks
++            ):
++                continue
++            last_user_index = idx
++            break
++    return last_user_index
++
++
++def render_message(
++    index: int,
++    messages: List[Dict[str, Any]],
++    thinking_mode: str,
++    drop_thinking: bool = True,
++    reasoning_effort: Union[str, int, None] = None,
++    image_order: Optional[List[int]] = None,
++    add_generation_prompt: bool = True,
++    continue_final_message: bool = False,
++) -> str:
++    """
++    Render a single message at the given index into its V4.1 encoded string form.
++    """
++    assert 0 <= index < len(messages)
++    assert thinking_mode in ["chat", "thinking"], (
++        f"Invalid thinking_mode `{thinking_mode}`"
++    )
++
++    msg = messages[index]
++    last_user_idx = find_last_user_index(messages)
++
++    role = msg.get("role")
++    content = msg.get("content")
++    tools = msg.get("tools")
++    response_format = msg.get("response_format")
++    tool_calls = msg.get("tool_calls")
++    reasoning_content = msg.get("reasoning_content")
++    is_last = index == len(messages) - 1
++    wo_eos = msg.get("wo_eos", False) or (is_last and continue_final_message)
++
++    # Collect source indices only from content that survives preprocessing.
++    if image_order is not None:
++        if role == "user" and msg.get("content_blocks"):
++            for block in msg["content_blocks"]:
++                if block.get("type") in ("text", "tool_result"):
++                    image_order.extend(block.get("_image_indices", []))
++        else:
++            image_order.extend(msg.get("_image_indices", []))
++
++    if tools:
++        tools = tools_from_openai_format(tools)
++    if tool_calls:
++        tool_calls = tool_calls_from_openai_format(tool_calls)
++
++    # Reasoning effort prefix (thinking mode, index 0 only)
++    reasoning_effort_prompt = render_reasoning_effort(
++        index, thinking_mode, reasoning_effort
++    )
++    # System token leads the conversation when there is a reasoning effort prompt
++    # or the first message is a system message.
++    prompt = (
++        SYSTEM_SP_TOKEN
++        if index == 0 and (reasoning_effort_prompt or role == "system")
++        else ""
++    )
++    prompt += reasoning_effort_prompt
++
++    if role == "system":
++        if index > 0:
++            # Mid-conversation system message
++            prompt += SYSTEM_SP_TOKEN
++        prompt += system_msg_template.format(content=content or "")
++        if tools:
++            prompt += "\n\n" + render_tools(tools)
++        if msg.get("updated_tools"):
++            schemas = tools_from_openai_format(msg["updated_tools"])
++            prompt += "\n\n### Updated Tool Schemas\n\n" + "\n".join(
++                to_json(t) for t in schemas
++            )
++        if response_format:
++            prompt += "\n\n" + response_format_template.format(
++                schema=to_json(response_format)
++            )
++
++    elif role == "developer":
++        assert content, f"Invalid message for role `{role}`: {msg}"
++
++        content_developer = USER_SP_TOKEN
++        content_developer += content
++
++        if tools:
++            content_developer += "\n\n" + render_tools(tools)
++        if response_format:
++            content_developer += "\n\n" + response_format_template.format(
++                schema=to_json(response_format)
++            )
++
++        prompt += user_msg_template.format(content=content_developer)
++
++    elif role == "user":
++        prompt += USER_SP_TOKEN
++
++        # Handle content blocks (tool results mixed with text)
++        content_blocks = msg.get("content_blocks")
++        if content_blocks:
++            parts = []
++            for block in content_blocks:
++                block_type = block.get("type")
++                if block_type == "text":
++                    parts.append(block.get("text", ""))
++                elif block_type == "tool_result":
++                    tool_content = block.get("content", "")
++                    if isinstance(tool_content, list):
++                        text_parts = []
++                        for b in tool_content:
++                            if b.get("type") == "text":
++                                text_parts.append(b.get("text", ""))
++                            else:
++                                text_parts.append(f"[Unsupported {b.get('type')}]")
++                        tool_content = "\n\n".join(text_parts)
++                    parts.append(tool_output_template.format(content=tool_content))
++                else:
++                    parts.append(f"[Unsupported {block_type}]")
++            prompt += "\n\n".join(parts)
++        else:
++            prompt += content or ""
++
++    elif role == "latest_reminder":
++        prompt += LATEST_REMINDER_SP_TOKEN + latest_reminder_msg_template.format(
++            content=content
++        )
++
++    elif role == "tool":
++        raise NotImplementedError(
++            "deepseek_v41 merges tool messages into user; please preprocess with merge_tool_messages()"
++        )
++
++    elif role == "assistant":
++        thinking_part = ""
++        tc_content = ""
++
++        if tool_calls:
++            tc_list = [
++                tool_call_template.format(
++                    dsml_token=dsml_token,
++                    tool_call_tag_name=tool_call_tag_name,
++                    name=_tool_name_for_encoding(tc),
++                    arguments=encode_arguments_to_dsml(tc),
++                )
++                for tc in tool_calls
++            ]
++            tc_content += "\n\n" + tool_calls_template.format(
++                dsml_token=dsml_token,
++                tool_calls="\n".join(tc_list),
++                tc_block_name=tool_calls_block_name,
++            )
++
++        summary_content = content or ""
++        rc = reasoning_content or ""
++
++        # Check if previous message has a task - if so, this is a task output (no thinking)
++        prev_has_task = index - 1 >= 0 and messages[index - 1].get("task") is not None
++
++        if thinking_mode == "thinking" and not prev_has_task:
++            if not drop_thinking or index > last_user_idx:
++                thinking_part = (
++                    thinking_template.format(reasoning_content=rc) + thinking_end_token
++                )
++                if (
++                    is_last
++                    and continue_final_message
++                    and rc
++                    and not summary_content
++                    and not tc_content
++                ):
++                    thinking_part = rc
++            else:
++                thinking_part = ""
++
++        if wo_eos:
++            prompt += assistant_msg_wo_eos_template.format(
++                reasoning=thinking_part,
++                content=summary_content,
++                tool_calls=tc_content,
++            )
++        else:
++            prompt += assistant_msg_template.format(
++                reasoning=thinking_part,
++                content=summary_content,
++                tool_calls=tc_content,
++            )
++    else:
++        raise ValueError(f"Invalid role: {role}")
++
++    # Historical assistant separators are needed even without a generation prompt.
++    if is_last and not add_generation_prompt:
++        return prompt
++
++    # Append transition tokens based on what follows
++    if index + 1 < len(messages) and messages[index + 1].get("role") not in [
++        "assistant",
++        "latest_reminder",
++    ]:
++        return prompt
++
++    task = messages[index].get("task")
++    if task is not None:
++        # Task special token for internal classification tasks
++        assert task in VALID_TASKS, (
++            f"Invalid task: '{task}'. Valid tasks are: {list(VALID_TASKS)}"
++        )
++        task_sp_token = DS_TASK_SP_TOKENS[task]
++
++        if task != "action":
++            # Non-action tasks: append task sp token directly after the message
++            prompt += task_sp_token
++        else:
++            # Action task: append Assistant + thinking token + action sp token
++            prompt += ASSISTANT_SP_TOKEN
++            prompt += (
++                thinking_end_token
++                if thinking_mode != "thinking"
++                else thinking_start_token
++            )
++            prompt += task_sp_token
++
++    elif (
++        messages[index].get("role") in ["user", "developer"]
++        or (messages[index].get("role") == "system" and index > 0)
++    ):
++        # Normal generation: append Assistant + thinking token
++        # (mid-conversation system messages also trigger the assistant header)
++        prompt += ASSISTANT_SP_TOKEN
++        if not drop_thinking and thinking_mode == "thinking":
++            prompt += thinking_start_token
++        elif drop_thinking and thinking_mode == "thinking" and index >= last_user_idx:
++            prompt += thinking_start_token
++        else:
++            prompt += thinking_end_token
++
++    return prompt
++
++
++def _drop_thinking_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
++    """
++    Drop reasoning_content and non-essential messages before the last user message.
++    Same as V4, but uses the V4.1 last-user definition (mid systems count).
++    """
++    last_user_idx = find_last_user_index(messages)
++    result = []
++    keep_roles = {"user", "system", "tool", "latest_reminder", "direct_search_results"}
++
++    for idx, msg in enumerate(messages):
++        role = msg.get("role")
++        if role in keep_roles or idx >= last_user_idx:
++            result.append(msg)
++        elif role == "assistant":
++            msg = copy.copy(msg)
++            msg.pop("reasoning_content", None)
++            result.append(msg)
++        # developer and other roles before last_user_idx are dropped
++
++    return result
++
++
++def encode_messages(
++    messages: List[Dict[str, Any]],
++    thinking_mode: str,
++    context: Optional[List[Dict[str, Any]]] = None,
++    drop_thinking: bool = True,
++    add_default_bos_token: bool = True,
++    reasoning_effort: Union[str, int, None] = None,
++    image_order: Optional[List[int]] = None,
++    add_generation_prompt: bool = True,
++    continue_final_message: bool = False,
++) -> str:
++    """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
++    if continue_final_message:
++        if not messages or messages[-1].get("role") != "assistant":
++            raise ValueError(
++                "continue_final_message requires a final assistant message"
++            )
++        add_generation_prompt = False
++
++    context = context if context else []
++
++    # Preprocess: merge tool messages and sort tool results
++    messages = merge_tool_messages(messages)
++    messages = sort_tool_results_by_call_order(context + messages)[len(context) :]
++    if context:
++        context = merge_tool_messages(context)
++        context = sort_tool_results_by_call_order(context)
++
++    full_messages = context + messages
++
++    prompt = bos_token if add_default_bos_token and len(context) == 0 else ""
++
++    # Resolve drop_thinking: if any message has tools defined, don't drop thinking
++    effective_drop_thinking = drop_thinking
++    if any(m.get("tools") for m in full_messages):
++        effective_drop_thinking = False
++
++    if thinking_mode == "thinking" and effective_drop_thinking:
++        full_messages = _drop_thinking_messages(full_messages)
++        num_to_render = len(full_messages) - len(_drop_thinking_messages(context))
++        context_len = len(full_messages) - num_to_render
++    else:
++        num_to_render = len(messages)
++        context_len = len(context)
++
++    for idx in range(num_to_render):
++        prompt += render_message(
++            idx + context_len,
++            full_messages,
++            thinking_mode=thinking_mode,
++            drop_thinking=effective_drop_thinking,
++            reasoning_effort=reasoning_effort,
++            image_order=image_order,
++            add_generation_prompt=add_generation_prompt,
++            continue_final_message=continue_final_message,
++        )
++
++    return prompt
+--- a/vllm_router/services/kv_events/index.py
++++ b/vllm_router/services/kv_events/index.py
+@@ -0,0 +1,388 @@
++# Copyright 2024-2025 The vLLM Production Stack Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Exact, hash-algorithm-independent KV prefix cache index driven by vLLM KVEvents."""
++
++from __future__ import annotations
++
++import array
++import json
++import struct
++import threading
++from collections.abc import Sequence
++from typing import Any, Optional, Union
++
++import xxhash
++from prometheus_client import Gauge
++
++ExternalBlockHash = Union[bytes, int]
++TargetGroup = tuple[str, int, int]  # (backend_url, dp_rank, group_idx)
++
++_ROOT_NODE = b""
++_IGNORED_SPEC_KINDS = frozenset(
++    {
++        "sliding_window",
++        "sliding_window_mla",
++        "mamba",
++        "cross_attention",
++    }
++)
++_ALLOWED_MEDIUMS = frozenset({None, "GPU", "CPU"})
++
++kv_cached_blocks_gauge = Gauge(
++    "vllm_router_kv_cached_blocks",
++    "Number of full-attention KV blocks currently indexed per decode backend and DP rank",
++    ["backend", "dp_rank"],
++)
++
++
++def _normalize_extra_key(raw: Any) -> Optional[tuple[Any, ...]]:
++    """Canonicalize an untagged per-block extra_keys entry into a hashable tuple."""
++    if raw is None:
++        return None
++    if isinstance(raw, (list, tuple)):
++        if not raw:
++            return None
++        return tuple(
++            tuple(item) if isinstance(item, list) else item for item in raw
++        )
++    return (raw,)
++
++
++def _query_extra_key(
++    is_first_block: bool,
++    lora_name: Optional[str],
++    cache_salt: Optional[str],
++) -> Optional[tuple[Any, ...]]:
++    """Mirror vLLM's untagged event extra_keys layout for a text query block.
++
++    In vLLM (`generate_block_hash_extra_keys` -> `to_event_extra_keys`):
++      - lora_name appears on every block (if set)
++      - cache_salt appears on block 0 only (if set)
++    """
++    parts: list[Any] = []
++    if lora_name:
++        parts.append(lora_name)
++    if is_first_block and cache_salt:
++        parts.append(cache_salt)
++    return tuple(parts) if parts else None
++
++
++def _hash_block_node(
++    parent_canon: bytes,
++    block_size: int,
++    token_ids: Sequence[int],
++    extra_key: Optional[tuple[Any, ...]],
++) -> bytes:
++    """Compute a canonical 16-byte node ID independent of vLLM's internal hash algo."""
++    h = xxhash.xxh128()
++    h.update(parent_canon)
++    h.update(struct.pack("<I", block_size))
++    try:
++        buf = array.array("I", token_ids)
++        h.update(buf.tobytes())
++    except (OverflowError, TypeError):
++        h.update(
++            json.dumps(list(token_ids), separators=(",", ":")).encode("utf-8")
++        )
++    if extra_key is not None:
++        h.update(b"\x01")
++        h.update(
++            json.dumps(
++                extra_key,
++                separators=(",", ":"),
++                sort_keys=True,
++                default=repr,
++            ).encode("utf-8")
++        )
++    return h.digest()
++
++
++class KVCacheIndex:
++    """Thread-safe exact prefix-cache index tracking vLLM Decode engines.
++
++    Each block stored by a vLLM engine is mapped from its engine-specific
++    `ExternalBlockHash` into a canonical deterministic `xxh128` chain ID over
++    `(parent_canon, block_size, block_token_ids, extra_key)`. This makes the
++    index completely independent of vLLM's prefix-caching hash algorithm
++    (sha256 / xxhash / random per-process seed / int vs bytes hashes).
++    """
++
++    def __init__(self) -> None:
++        self._lock = threading.RLock()
++        # canonical_node_id -> set of resident (backend, dp_rank, group_idx)
++        self._residents: dict[bytes, set[TargetGroup]] = {}
++        # (backend, dp_rank, group_idx) -> {external_block_hash: canonical_node_id}
++        self._target_nodes: dict[TargetGroup, dict[ExternalBlockHash, bytes]] = {}
++        # (backend, dp_rank, group_idx) -> block_size
++        self._target_block_size: dict[TargetGroup, int] = {}
++        # (backend, dp_rank) -> set of full-attention group_idx values observed
++        self._full_groups: dict[tuple[str, int], set[int]] = {}
++        # (backend, dp_rank) -> set of ignored (SWA / Mamba / etc.) group_idx values
++        self._ignored_groups: dict[tuple[str, int], set[int]] = {}
++        # Active distinct block sizes across full-attention groups
++        self._active_block_sizes: set[int] = set()
++
++    def _update_gauge(self, backend: str, dp_rank: int) -> None:
++        groups = self._full_groups.get((backend, dp_rank))
++        if not groups:
++            total = 0
++        else:
++            total = sum(
++                len(self._target_nodes.get((backend, dp_rank, g), ()))
++                for g in groups
++            )
++        kv_cached_blocks_gauge.labels(
++            backend=backend, dp_rank=str(dp_rank)
++        ).set(total)
++
++    def on_block_stored(
++        self,
++        backend: str,
++        dp_rank: int,
++        block_hashes: Sequence[ExternalBlockHash],
++        parent_block_hash: Optional[ExternalBlockHash],
++        token_ids: Sequence[int],
++        block_size: int,
++        *,
++        group_idx: Optional[int] = 0,
++        extra_keys: Optional[Sequence[Any]] = None,
++        kv_cache_spec_kind: Optional[str] = None,
++        kv_cache_spec_sliding_window: Optional[int] = None,
++        medium: Optional[str] = None,
++        locality: Optional[str] = None,
++    ) -> int:
++        """Record newly cached blocks from a vLLM `BlockStored` event.
++
++        Returns the number of blocks indexed (0 if filtered out or orphaned).
++        """
++        if not block_hashes or block_size <= 0:
++            return 0
++        if locality == "REMOTE" or medium not in _ALLOWED_MEDIUMS:
++            return 0
++
++        gid = 0 if group_idx is None else int(group_idx)
++        key = (backend, dp_rank)
++
++        if (
++            kv_cache_spec_sliding_window is not None
++            or kv_cache_spec_kind in _IGNORED_SPEC_KINDS
++        ):
++            with self._lock:
++                self._ignored_groups.setdefault(key, set()).add(gid)
++            return 0
++
++        if len(token_ids) != len(block_hashes) * block_size:
++            # Masked/null blocks (e.g. non-contiguous SWA) cannot be walked
++            # contiguously from parent_block_hash.
++            return 0
++
++        tid: TargetGroup = (backend, dp_rank, gid)
++        with self._lock:
++            if gid in self._ignored_groups.get(key, ()):
++                return 0
++
++            nodes = self._target_nodes.setdefault(tid, {})
++            if parent_block_hash is None:
++                cur_canon = _ROOT_NODE
++            else:
++                parent_canon = nodes.get(parent_block_hash)
++                if parent_canon is None:
++                    # Parent was evicted or emitted before subscriber connected.
++                    return 0
++                cur_canon = parent_canon
++
++            self._full_groups.setdefault(key, set()).add(gid)
++            self._target_block_size[tid] = block_size
++            self._active_block_sizes.add(block_size)
++
++            indexed = 0
++            for i, ext_hash in enumerate(block_hashes):
++                start = i * block_size
++                blk_tokens = token_ids[start : start + block_size]
++                ek = (
++                    _normalize_extra_key(extra_keys[i])
++                    if extra_keys is not None and i < len(extra_keys)
++                    else None
++                )
++                next_canon = _hash_block_node(
++                    cur_canon, block_size, blk_tokens, ek
++                )
++                old_canon = nodes.get(ext_hash)
++                if old_canon is not None and old_canon != next_canon:
++                    old_res = self._residents.get(old_canon)
++                    if old_res is not None:
++                        old_res.discard(tid)
++                        if not old_res:
++                            del self._residents[old_canon]
++                nodes[ext_hash] = next_canon
++                self._residents.setdefault(next_canon, set()).add(tid)
++                cur_canon = next_canon
++                indexed += 1
++
++            self._update_gauge(backend, dp_rank)
++            return indexed
++
++    def on_block_removed(
++        self,
++        backend: str,
++        dp_rank: int,
++        block_hashes: Sequence[ExternalBlockHash],
++        *,
++        group_idx: Optional[int] = 0,
++        medium: Optional[str] = None,
++        locality: Optional[str] = None,
++    ) -> int:
++        """Remove evicted blocks from a vLLM `BlockRemoved` event."""
++        if not block_hashes:
++            return 0
++        if locality == "REMOTE" or medium not in _ALLOWED_MEDIUMS:
++            return 0
++
++        gid = 0 if group_idx is None else int(group_idx)
++        tid: TargetGroup = (backend, dp_rank, gid)
++        removed = 0
++        with self._lock:
++            nodes = self._target_nodes.get(tid)
++            if not nodes:
++                return 0
++            for ext_hash in block_hashes:
++                canon = nodes.pop(ext_hash, None)
++                if canon is None:
++                    continue
++                res = self._residents.get(canon)
++                if res is not None:
++                    res.discard(tid)
++                    if not res:
++                        del self._residents[canon]
++                removed += 1
++            if removed:
++                self._update_gauge(backend, dp_rank)
++        return removed
++
++    def on_all_blocks_cleared(self, backend: str, dp_rank: int) -> int:
++        """Clear all indexed blocks for `(backend, dp_rank)`."""
++        key = (backend, dp_rank)
++        removed = 0
++        with self._lock:
++            tids = [
++                tid
++                for tid in list(self._target_nodes)
++                if tid[0] == backend and tid[1] == dp_rank
++            ]
++            for tid in tids:
++                nodes = self._target_nodes.pop(tid, {})
++                for canon in nodes.values():
++                    res = self._residents.get(canon)
++                    if res is not None:
++                        res.discard(tid)
++                        if not res:
++                            del self._residents[canon]
++                    removed += 1
++                self._target_block_size.pop(tid, None)
++            self._full_groups.pop(key, None)
++            self._ignored_groups.pop(key, None)
++            self._active_block_sizes = set(self._target_block_size.values())
++            self._update_gauge(backend, dp_rank)
++        return removed
++
++    def match_prefix(
++        self,
++        token_ids: Sequence[int],
++        *,
++        backend: Optional[str] = None,
++        lora_name: Optional[str] = None,
++        cache_salt: Optional[str] = None,
++        alignment: int = 0,
++    ) -> dict[tuple[str, int], int]:
++        """Return `{ (backend, dp_rank): matched_tokens }` for `token_ids`.
++
++        Only contiguous prefixes starting at token 0 are counted. When an engine
++        has multiple full-attention KV cache groups, the minimum across all
++        groups is returned so the match never overestimates actual vLLM reuse.
++        """
++        n_tokens = len(token_ids)
++        if n_tokens == 0:
++            return {}
++
++        with self._lock:
++            if not self._active_block_sizes or not self._full_groups:
++                return {}
++
++            if backend is not None and backend != "*":
++                target_keys = [
++                    k for k in self._full_groups if k[0] == backend
++                ]
++            else:
++                target_keys = list(self._full_groups)
++
++            if not target_keys:
++                return {}
++
++            # Group candidate (backend, dp_rank, group_idx) by block_size.
++            groups_by_bs: dict[int, set[TargetGroup]] = {}
++            for b, dp in target_keys:
++                for g in self._full_groups[(b, dp)]:
++                    tid = (b, dp, g)
++                    bs = self._target_block_size.get(tid)
++                    if bs is not None and bs <= n_tokens:
++                        groups_by_bs.setdefault(bs, set()).add(tid)
++
++            matched_by_group: dict[TargetGroup, int] = {}
++            for bs, candidate_tids in groups_by_bs.items():
++                active = set(candidate_tids)
++                cur_canon = _ROOT_NODE
++                pos = 0
++                while pos + bs <= n_tokens and active:
++                    ek = _query_extra_key(pos == 0, lora_name, cache_salt)
++                    next_canon = _hash_block_node(
++                        cur_canon, bs, token_ids[pos : pos + bs], ek
++                    )
++                    res = self._residents.get(next_canon)
++                    if not res:
++                        break
++                    active &= res
++                    if not active:
++                        break
++                    pos += bs
++                    for tid in active:
++                        matched_by_group[tid] = pos
++                    cur_canon = next_canon
++
++            result: dict[tuple[str, int], int] = {}
++            for key in target_keys:
++                b, dp = key
++                gids = self._full_groups[key]
++                matched = min(
++                    matched_by_group.get((b, dp, g), 0) for g in gids
++                )
++                if alignment > 0 and matched > 0:
++                    matched = (matched // alignment) * alignment
++                result[key] = matched
++            return result
++
++    def stats(self) -> dict[str, Any]:
++        """Return a snapshot of index occupancy for diagnostics and tests."""
++        with self._lock:
++            per_target = {
++                f"{b}#dp{dp}": sum(
++                    len(self._target_nodes.get((b, dp, g), ()))
++                    for g in gids
++                )
++                for (b, dp), gids in self._full_groups.items()
++            }
++            return {
++                "unique_nodes": len(self._residents),
++                "block_sizes": sorted(self._active_block_sizes),
++                "targets": per_target,
++            }
+--- a/vllm_router/services/kv_events/__init__.py
++++ b/vllm_router/services/kv_events/__init__.py
+@@ -0,0 +1,52 @@
++# Copyright 2024-2025 The vLLM Production Stack Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""vLLM KVEvents-aware routing and prefill bypass for PD disaggregation."""
++
++from vllm_router.services.kv_events.index import KVCacheIndex
++from vllm_router.services.kv_events.service import (
++    KVEventsRouter,
++    KVRouteDecision,
++    get_kv_events_router,
++    initialize_kv_events_router,
++    shutdown_kv_events_router,
++)
++from vllm_router.services.kv_events.subscriber import (
++    AllBlocksCleared,
++    BlockRemoved,
++    BlockStored,
++    EndpointSpec,
++    KVEventBatch,
++    KVEventSubscriber,
++    offset_endpoint_port,
++    parse_kv_events_endpoints,
++)
++from vllm_router.services.kv_events.tokenizer import RouterTokenizer
++
++__all__ = [
++    "AllBlocksCleared",
++    "BlockRemoved",
++    "BlockStored",
++    "EndpointSpec",
++    "KVCacheIndex",
++    "KVEventBatch",
++    "KVEventSubscriber",
++    "KVEventsRouter",
++    "KVRouteDecision",
++    "RouterTokenizer",
++    "get_kv_events_router",
++    "initialize_kv_events_router",
++    "offset_endpoint_port",
++    "parse_kv_events_endpoints",
++    "shutdown_kv_events_router",
++]
+--- a/vllm_router/services/kv_events/service.py
++++ b/vllm_router/services/kv_events/service.py
+@@ -0,0 +1,348 @@
++# Copyright 2024-2025 The vLLM Production Stack Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""KVEvents-aware routing & prefill-bypass decision service."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import os
++import threading
++import time
++from collections.abc import Iterator
++from dataclasses import dataclass
++from typing import Any, Optional
++
++from prometheus_client import Counter, Histogram
++
++from vllm_router.log import init_logger
++from vllm_router.services.kv_events.index import KVCacheIndex
++from vllm_router.services.kv_events.subscriber import (
++    EndpointSpec,
++    KVEventSubscriber,
++    parse_kv_events_endpoints,
++)
++from vllm_router.services.kv_events.tokenizer import RouterTokenizer
++
++logger = init_logger(__name__)
++
++kv_routing_decisions_total = Counter(
++    "vllm_router_kv_routing_decisions_total",
++    "Count of PD routing decisions made with KVEvents awareness",
++    ["decision"],
++)
++kv_matched_tokens_total = Counter(
++    "vllm_router_kv_matched_tokens_total",
++    "Total prompt tokens matched in decode KV cache before routing",
++    ["backend", "dp_rank"],
++)
++kv_uncached_tokens_total = Counter(
++    "vllm_router_kv_uncached_tokens_total",
++    "Total uncached prompt tokens across KV-aware routed requests",
++    ["decision"],
++)
++kv_tokenize_seconds = Histogram(
++    "vllm_router_kv_tokenize_seconds",
++    "Latency of in-process request tokenization and KV prefix lookup",
++    buckets=(0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5),
++)
++
++
++def _env_int(name: str, default: int) -> int:
++    raw = os.environ.get(name, "").strip()
++    if not raw:
++        return default
++    try:
++        return max(0, int(raw))
++    except ValueError:
++        return default
++
++
++def _env_bool(name: str, default: bool) -> bool:
++    raw = os.environ.get(name, "").strip().lower()
++    if not raw:
++        return default
++    return raw in ("1", "true", "yes", "on")
++
++
++def _default_bypass_threshold() -> int:
++    raw = os.environ.get("VLLM_ROUTER_KV_BYPASS_THRESHOLD", "").strip()
++    if raw:
++        try:
++            return max(0, int(raw))
++        except ValueError:
++            pass
++    min_prefill = _env_int("VLLM_ROUTER_MIN_PREFILL_TOKENS", 0)
++    return min_prefill if min_prefill > 0 else 1024
++
++
++@dataclass(frozen=True)
++class KVRouteDecision:
++    """Routing and prefill-bypass decision for a single PD request."""
++
++    total_tokens: int
++    matched_tokens: int
++    uncached_tokens: int
++    target_dp_rank: Optional[int]
++    bypass_prefill: bool
++    reason: str
++    backend_key: str = ""
++
++
++class KVEventsRouter:
++    """Coordinates `KVCacheIndex`, `KVEventSubscriber`, and `RouterTokenizer`."""
++
++    def __init__(
++        self,
++        index: KVCacheIndex,
++        tokenizer: RouterTokenizer,
++        endpoints: list[EndpointSpec],
++        *,
++        subscriber: Optional[KVEventSubscriber] = None,
++        bypass_threshold: Optional[int] = None,
++        match_alignment: Optional[int] = None,
++        dp_pinning: Optional[bool] = None,
++    ) -> None:
++        self.index = index
++        self.tokenizer = tokenizer
++        self.endpoints = list(endpoints)
++        self.subscriber = subscriber
++        self.bypass_threshold = (
++            _default_bypass_threshold()
++            if bypass_threshold is None
++            else max(0, int(bypass_threshold))
++        )
++        self.match_alignment = (
++            _env_int("VLLM_ROUTER_KV_MATCH_ALIGNMENT", 0)
++            if match_alignment is None
++            else max(0, int(match_alignment))
++        )
++        self.dp_pinning = (
++            _env_bool("VLLM_ROUTER_KV_DP_PINNING", True)
++            if dp_pinning is None
++            else bool(dp_pinning)
++        )
++        self._ep_by_url: dict[str, EndpointSpec] = {
++            ep.backend_url.rstrip("/"): ep for ep in self.endpoints
++        }
++        self._inflight_lock = threading.Lock()
++        self._inflight: dict[tuple[str, int], int] = {}
++
++    def start(self) -> None:
++        if self.subscriber is not None:
++            self.subscriber.start()
++
++    def stop(self) -> None:
++        if self.subscriber is not None:
++            self.subscriber.stop()
++
++    def _resolve_endpoint(self, decode_url: str) -> Optional[EndpointSpec]:
++        norm = decode_url.rstrip("/")
++        if norm in self._ep_by_url:
++            return self._ep_by_url[norm]
++        if "*" in self._ep_by_url:
++            return self._ep_by_url["*"]
++        if len(self._ep_by_url) == 1:
++            return next(iter(self._ep_by_url.values()))
++        return None
++
++    @contextlib.contextmanager
++    def track_inflight(
++        self, decode_url: str, dp_rank: Optional[int]
++    ) -> Iterator[None]:
++        if dp_rank is None:
++            yield
++            return
++        ep = self._resolve_endpoint(decode_url)
++        key = (ep.backend_url if ep is not None else decode_url.rstrip("/"), dp_rank)
++        with self._inflight_lock:
++            self._inflight[key] = self._inflight.get(key, 0) + 1
++        try:
++            yield
++        finally:
++            with self._inflight_lock:
++                cur = self._inflight.get(key, 0)
++                if cur <= 1:
++                    self._inflight.pop(key, None)
++                else:
++                    self._inflight[key] = cur - 1
++
++    def record_short_bypass(self) -> None:
++        kv_routing_decisions_total.labels(decision="bypass_short").inc()
++
++    def route(
++        self,
++        decode_url: str,
++        token_ids: list[int],
++        request_json: Optional[dict[str, Any]] = None,
++    ) -> KVRouteDecision:
++        """Choose the best DP rank and decide whether to bypass the Prefill hop."""
++        total_tokens = len(token_ids)
++        ep = self._resolve_endpoint(decode_url)
++        backend_key = ep.backend_url if ep is not None else decode_url.rstrip("/")
++        dp_size = ep.dp_size if ep is not None else 1
++
++        req = request_json or {}
++        cache_salt = req.get("cache_salt")
++        if not isinstance(cache_salt, str):
++            cache_salt = None
++
++        matches = self.index.match_prefix(
++            token_ids,
++            backend=backend_key,
++            cache_salt=cache_salt,
++            alignment=self.match_alignment,
++        )
++
++        scores: dict[int, int] = {
++            dp: matches.get((backend_key, dp), 0) for dp in range(dp_size)
++        }
++        best_matched = max(scores.values()) if scores else 0
++        best_dps = [dp for dp, m in scores.items() if m == best_matched]
++
++        target_dp_rank: Optional[int] = None
++        if (
++            dp_size > 1
++            and self.dp_pinning
++            and best_matched > 0
++            and len(best_dps) < dp_size
++        ):
++            # Cache locality strictly differentiates DP ranks: pin the warmest
++            # rank, breaking ties among equally-warm ranks by fewest in-flight.
++            with self._inflight_lock:
++                target_dp_rank = min(
++                    best_dps,
++                    key=lambda dp: (self._inflight.get((backend_key, dp), 0), dp),
++                )
++
++        uncached_tokens = max(0, total_tokens - best_matched)
++        bypass_prefill = (
++            self.bypass_threshold > 0 and uncached_tokens < self.bypass_threshold
++        )
++        decision_label = "bypass_kv_hit" if bypass_prefill else "prefill_kv_miss"
++
++        kv_routing_decisions_total.labels(decision=decision_label).inc()
++        kv_uncached_tokens_total.labels(decision=decision_label).inc(
++            uncached_tokens
++        )
++        if best_matched > 0:
++            metric_dp = (
++                str(target_dp_rank)
++                if target_dp_rank is not None
++                else ("0" if dp_size == 1 else "any")
++            )
++            kv_matched_tokens_total.labels(
++                backend=backend_key, dp_rank=metric_dp
++            ).inc(best_matched)
++
++        return KVRouteDecision(
++            total_tokens=total_tokens,
++            matched_tokens=best_matched,
++            uncached_tokens=uncached_tokens,
++            target_dp_rank=target_dp_rank,
++            bypass_prefill=bypass_prefill,
++            reason=decision_label,
++            backend_key=backend_key,
++        )
++
++    async def evaluate_request(
++        self,
++        decode_url: str,
++        request_json: dict[str, Any],
++        endpoint: str = "",
++    ) -> Optional[KVRouteDecision]:
++        """Tokenize off the event loop and compute a `KVRouteDecision`."""
++        t0 = time.perf_counter()
++        try:
++            token_ids = await asyncio.to_thread(
++                self.tokenizer.tokenize_request, request_json, endpoint
++            )
++            if token_ids is None:
++                kv_routing_decisions_total.labels(
++                    decision="prefill_fallback"
++                ).inc()
++                return None
++            return self.route(decode_url, token_ids, request_json)
++        except Exception as exc:
++            logger.warning(
++                "KVEvents routing evaluation failed; falling back to standard PD: %s",
++                exc,
++            )
++            kv_routing_decisions_total.labels(
++                decision="prefill_fallback"
++            ).inc()
++            return None
++        finally:
++            kv_tokenize_seconds.observe(time.perf_counter() - t0)
++
++
++_singleton_lock = threading.Lock()
++_singleton: Optional[KVEventsRouter] = None
++
++
++def get_kv_events_router() -> Optional[KVEventsRouter]:
++    return _singleton
++
++
++def initialize_kv_events_router() -> Optional[KVEventsRouter]:
++    """Initialize and start the process-wide `KVEventsRouter` from env vars."""
++    global _singleton
++    endpoints_raw = os.environ.get("VLLM_ROUTER_KV_EVENTS_ENDPOINTS", "").strip()
++    tokenizer_path = os.environ.get("VLLM_ROUTER_TOKENIZER_PATH", "").strip()
++    if not endpoints_raw or not tokenizer_path:
++        if endpoints_raw or tokenizer_path:
++            logger.warning(
++                "KVEvents routing disabled: both VLLM_ROUTER_KV_EVENTS_ENDPOINTS "
++                "and VLLM_ROUTER_TOKENIZER_PATH must be set."
++            )
++        return None
++
++    with _singleton_lock:
++        if _singleton is not None:
++            return _singleton
++        specs = parse_kv_events_endpoints(endpoints_raw)
++        if not specs:
++            return None
++        tok_mode = os.environ.get("VLLM_ROUTER_TOKENIZER_MODE", "auto")
++        tokenizer = RouterTokenizer(tokenizer_path, mode=tok_mode)
++        index = KVCacheIndex()
++        subscriber = KVEventSubscriber(index, specs)
++        router = KVEventsRouter(
++            index=index,
++            tokenizer=tokenizer,
++            endpoints=specs,
++            subscriber=subscriber,
++        )
++        router.start()
++        _singleton = router
++        logger.info(
++            "KVEvents-aware routing enabled: endpoints=%d, tokenizer_mode=%s, "
++            "bypass_threshold=%d, match_alignment=%d, dp_pinning=%s",
++            len(specs),
++            tokenizer.mode,
++            router.bypass_threshold,
++            router.match_alignment,
++            router.dp_pinning,
++        )
++        return _singleton
++
++
++def shutdown_kv_events_router() -> None:
++    global _singleton
++    with _singleton_lock:
++        router = _singleton
++        _singleton = None
++    if router is not None:
++        logger.info("Closing KVEvents subscriber")
++        router.stop()
+--- a/vllm_router/services/kv_events/subscriber.py
++++ b/vllm_router/services/kv_events/subscriber.py
+@@ -0,0 +1,487 @@
++# Copyright 2024-2025 The vLLM Production Stack Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""ZMQ subscriber for vLLM native KVEvents (PUB + ROUTER replay)."""
++
++from __future__ import annotations
++
++import threading
++import time
++from dataclasses import dataclass
++from typing import Any, Optional, Union
++
++import msgspec
++import zmq
++from prometheus_client import Counter
++
++from vllm_router.log import init_logger
++from vllm_router.services.kv_events.index import ExternalBlockHash, KVCacheIndex
++
++logger = init_logger(__name__)
++
++END_SEQ = (-1).to_bytes(8, "big", signed=True)
++
++kv_events_received_total = Counter(
++    "vllm_router_kv_events_received_total",
++    "Count of vLLM KVEvents processed by the router",
++    ["backend", "dp_rank", "event_type"],
++)
++
++
++class KVCacheEvent(msgspec.Struct, omit_defaults=True, gc=False, tag=True):
++    """Wire-compatible mirror of `vllm.distributed.kv_events.KVCacheEvent`."""
++
++
++class BlockStored(KVCacheEvent):
++    block_hashes: list[ExternalBlockHash]
++    parent_block_hash: Optional[ExternalBlockHash] = None
++    token_ids: list[int] = msgspec.field(default_factory=list)
++    block_size: int = 0
++    lora_id: Optional[int] = None
++    medium: Optional[str] = None
++    lora_name: Optional[str] = None
++    extra_keys: Optional[list[Any]] = None
++    group_idx: Optional[int] = None
++    kv_cache_spec_kind: Optional[str] = None
++    kv_cache_spec_sliding_window: Optional[int] = None
++    locality: Optional[str] = None
++    ownership: Optional[str] = None
++    session_id: Optional[str] = None
++    lookahead_token_ids: Optional[list[list[int]]] = None
++
++
++class BlockRemoved(KVCacheEvent):
++    block_hashes: list[ExternalBlockHash]
++    medium: Optional[str] = None
++    group_idx: Optional[int] = None
++    locality: Optional[str] = None
++    ownership: Optional[str] = None
++
++
++class AllBlocksCleared(KVCacheEvent):
++    pass
++
++
++class KVEventBatch(
++    msgspec.Struct,
++    array_like=True,
++    omit_defaults=True,
++    gc=False,
++):
++    """Wire-compatible mirror of `vllm.distributed.kv_events.KVEventBatch`."""
++
++    ts: float
++    events: list[Union[BlockStored, BlockRemoved, AllBlocksCleared]]
++    data_parallel_rank: Optional[int] = None
++
++
++_BATCH_DECODER = msgspec.msgpack.Decoder(KVEventBatch)
++
++
++@dataclass(frozen=True)
++class EndpointSpec:
++    """Configuration for subscribing to one Decode backend's KVEvents."""
++
++    backend_url: str
++    pub_endpoint: str
++    dp_size: int = 1
++    replay_endpoint: Optional[str] = None
++    topic: str = ""
++
++
++def offset_endpoint_port(
++    endpoint: Optional[str], data_parallel_rank: int
++) -> Optional[str]:
++    """Mirror `ZmqEventPublisher.offset_endpoint_port` for DP > 1."""
++    if not endpoint or data_parallel_rank == 0:
++        return endpoint
++    if "inproc" in endpoint:
++        return f"{endpoint}_dp{data_parallel_rank}"
++    if "tcp" in endpoint and ":" in endpoint:
++        last_colon = endpoint.rfind(":")
++        base_addr = endpoint[:last_colon]
++        base_port = int(endpoint[last_colon + 1 :])
++        if base_port == 0:
++            return endpoint
++        return f"{base_addr}:{base_port + data_parallel_rank}"
++    raise ValueError(f"Unsupported ZMQ endpoint for DP offset: {endpoint!r}")
++
++
++def parse_kv_events_endpoints(raw: str) -> list[EndpointSpec]:
++    """Parse `VLLM_ROUTER_KV_EVENTS_ENDPOINTS`.
++
++    Format (comma-separated backends, semicolon-separated options per backend):
++        http://127.0.0.1:18001=tcp://127.0.0.1:5557;dp=3;replay=tcp://127.0.0.1:5567;topic=
++    Or bare ZMQ endpoint for a single decode backend (bound to wildcard "*"):
++        tcp://127.0.0.1:5557;replay=tcp://127.0.0.1:5567
++    """
++    specs: list[EndpointSpec] = []
++    if not raw or not raw.strip():
++        return specs
++
++    for entry in raw.split(","):
++        entry = entry.strip()
++        if not entry:
++            continue
++        parts = [p.strip() for p in entry.split(";") if p.strip()]
++        if not parts:
++            continue
++        head = parts[0]
++        if "=" in head:
++            backend_url, pub_endpoint = head.split("=", 1)
++            backend_url = backend_url.strip().rstrip("/")
++            pub_endpoint = pub_endpoint.strip()
++        else:
++            backend_url = "*"
++            pub_endpoint = head
++
++        dp_size = 1
++        replay_endpoint: Optional[str] = None
++        topic = ""
++        for opt in parts[1:]:
++            if "=" not in opt:
++                raise ValueError(f"Malformed KV events option: {opt!r}")
++            k, v = opt.split("=", 1)
++            k = k.strip().lower()
++            v = v.strip()
++            if k in ("dp", "dp_size", "data_parallel_size"):
++                dp_size = max(1, int(v))
++            elif k in ("replay", "replay_endpoint"):
++                replay_endpoint = v or None
++            elif k == "topic":
++                topic = v
++            else:
++                raise ValueError(f"Unknown KV events option: {k!r}")
++
++        if not pub_endpoint:
++            raise ValueError(f"Missing ZMQ pub endpoint in {entry!r}")
++        specs.append(
++            EndpointSpec(
++                backend_url=backend_url,
++                pub_endpoint=pub_endpoint,
++                dp_size=dp_size,
++                replay_endpoint=replay_endpoint,
++                topic=topic,
++            )
++        )
++    return specs
++
++
++@dataclass
++class _StreamState:
++    backend_url: str
++    dp_rank: int
++    pub_endpoint: str
++    replay_endpoint: Optional[str]
++    topic_bytes: bytes
++    socket: zmq.Socket
++    last_seq: Optional[int] = None
++    replayed_on_first_msg: bool = False
++
++
++class KVEventSubscriber:
++    """Background daemon thread ingesting ZMQ KVEvents into `KVCacheIndex`."""
++
++    def __init__(
++        self,
++        index: KVCacheIndex,
++        endpoints: list[EndpointSpec],
++        *,
++        replay_timeout_ms: int = 1500,
++        poll_timeout_ms: int = 100,
++        hwm: int = 100_000,
++    ) -> None:
++        self._index = index
++        self._endpoints = list(endpoints)
++        self._replay_timeout_ms = replay_timeout_ms
++        self._poll_timeout_ms = poll_timeout_ms
++        self._hwm = hwm
++        self._ctx = zmq.Context.instance()
++        self._stop_event = threading.Event()
++        self._thread: Optional[threading.Thread] = None
++        self._ready_event = threading.Event()
++
++    def start(self) -> None:
++        if self._thread is not None and self._thread.is_alive():
++            return
++        self._stop_event.clear()
++        self._ready_event.clear()
++        self._thread = threading.Thread(
++            target=self._run,
++            name="vllm-router-kv-events",
++            daemon=True,
++        )
++        self._thread.start()
++
++    def wait_ready(self, timeout: float = 2.0) -> bool:
++        return self._ready_event.wait(timeout=timeout)
++
++    def stop(self, timeout: float = 2.0) -> None:
++        self._stop_event.set()
++        if self._thread is not None and self._thread.is_alive():
++            self._thread.join(timeout=timeout)
++        self._thread = None
++
++    def _apply_batch(
++        self, state: _StreamState, payload: bytes
++    ) -> None:
++        try:
++            batch = _BATCH_DECODER.decode(payload)
++        except Exception as exc:
++            logger.warning(
++                "Failed to decode KVEventBatch from %s dp=%d: %s",
++                state.backend_url,
++                state.dp_rank,
++                exc,
++            )
++            return
++
++        dp_rank = (
++            batch.data_parallel_rank
++            if batch.data_parallel_rank is not None
++            else state.dp_rank
++        )
++        dp_label = str(dp_rank)
++        for ev in batch.events:
++            if isinstance(ev, BlockStored):
++                kv_events_received_total.labels(
++                    backend=state.backend_url,
++                    dp_rank=dp_label,
++                    event_type="block_stored",
++                ).inc()
++                self._index.on_block_stored(
++                    state.backend_url,
++                    dp_rank,
++                    ev.block_hashes,
++                    ev.parent_block_hash,
++                    ev.token_ids,
++                    ev.block_size,
++                    group_idx=ev.group_idx,
++                    extra_keys=ev.extra_keys,
++                    kv_cache_spec_kind=ev.kv_cache_spec_kind,
++                    kv_cache_spec_sliding_window=ev.kv_cache_spec_sliding_window,
++                    medium=ev.medium,
++                    locality=ev.locality,
++                )
++            elif isinstance(ev, BlockRemoved):
++                kv_events_received_total.labels(
++                    backend=state.backend_url,
++                    dp_rank=dp_label,
++                    event_type="block_removed",
++                ).inc()
++                self._index.on_block_removed(
++                    state.backend_url,
++                    dp_rank,
++                    ev.block_hashes,
++                    group_idx=ev.group_idx,
++                    medium=ev.medium,
++                    locality=ev.locality,
++                )
++            elif isinstance(ev, AllBlocksCleared):
++                kv_events_received_total.labels(
++                    backend=state.backend_url,
++                    dp_rank=dp_label,
++                    event_type="all_blocks_cleared",
++                ).inc()
++                self._index.on_all_blocks_cleared(state.backend_url, dp_rank)
++
++    def _replay_from(self, state: _StreamState, start_seq: int) -> int:
++        """Fetch missed batches `[start_seq, ...)` from vLLM's ROUTER replay socket."""
++        if not state.replay_endpoint:
++            return 0
++        sock = self._ctx.socket(zmq.DEALER)
++        sock.setsockopt(zmq.LINGER, 0)
++        sock.setsockopt(zmq.RCVTIMEO, self._replay_timeout_ms)
++        sock.setsockopt(zmq.SNDTIMEO, self._replay_timeout_ms)
++        replayed = 0
++        try:
++            sock.connect(state.replay_endpoint)
++            sock.send_multipart(
++                (b"", max(0, start_seq).to_bytes(8, "big"))
++            )
++            while not self._stop_event.is_set():
++                frames = sock.recv_multipart()
++                # ROUTER replies: (b"", topic, seq_bytes, payload)
++                if len(frames) == 4 and frames[0] == b"":
++                    _, _topic, seq_bytes, payload = frames
++                elif len(frames) == 3:
++                    _topic, seq_bytes, payload = frames
++                else:
++                    logger.warning(
++                        "Unexpected KV replay frame count=%d from %s",
++                        len(frames),
++                        state.replay_endpoint,
++                    )
++                    break
++                if seq_bytes == END_SEQ:
++                    break
++                seq = int.from_bytes(seq_bytes, "big")
++                if state.last_seq is not None and seq <= state.last_seq:
++                    continue
++                self._apply_batch(state, payload)
++                state.last_seq = seq
++                replayed += 1
++        except zmq.Again:
++            # Publisher may not be up yet; live SUB will catch up when it starts.
++            logger.debug(
++                "KV replay timed out for %s dp=%d (%s)",
++                state.backend_url,
++                state.dp_rank,
++                state.replay_endpoint,
++            )
++        except Exception as exc:
++            logger.warning(
++                "KV replay failed for %s dp=%d (%s): %s",
++                state.backend_url,
++                state.dp_rank,
++                state.replay_endpoint,
++                exc,
++            )
++        finally:
++            sock.close(linger=0)
++
++        if replayed:
++            kv_events_received_total.labels(
++                backend=state.backend_url,
++                dp_rank=str(state.dp_rank),
++                event_type="replay",
++            ).inc(replayed)
++            logger.info(
++                "Replayed %d KVEvent batches from %s dp=%d (up to seq=%s)",
++                replayed,
++                state.backend_url,
++                state.dp_rank,
++                state.last_seq,
++            )
++        return replayed
++
++    def _run(self) -> None:
++        poller = zmq.Poller()
++        streams: dict[zmq.Socket, _StreamState] = {}
++
++        try:
++            for spec in self._endpoints:
++                topic_bytes = spec.topic.encode("utf-8")
++                for dp_rank in range(spec.dp_size):
++                    pub_ep = offset_endpoint_port(spec.pub_endpoint, dp_rank)
++                    replay_ep = offset_endpoint_port(
++                        spec.replay_endpoint, dp_rank
++                    )
++                    assert pub_ep is not None
++                    sub = self._ctx.socket(zmq.SUB)
++                    sub.setsockopt(zmq.LINGER, 0)
++                    sub.setsockopt(zmq.RCVHWM, self._hwm)
++                    sub.setsockopt(zmq.SUBSCRIBE, topic_bytes)
++                    sub.connect(pub_ep)
++                    state = _StreamState(
++                        backend_url=spec.backend_url,
++                        dp_rank=dp_rank,
++                        pub_endpoint=pub_ep,
++                        replay_endpoint=replay_ep,
++                        topic_bytes=topic_bytes,
++                        socket=sub,
++                    )
++                    streams[sub] = state
++                    poller.register(sub, zmq.POLLIN)
++                    logger.info(
++                        "Subscribed to vLLM KVEvents: backend=%s dp=%d pub=%s replay=%s",
++                        spec.backend_url,
++                        dp_rank,
++                        pub_ep,
++                        replay_ep,
++                    )
++
++            # Signal subscribers are connected before attempting optional replay.
++            self._ready_event.set()
++
++            # Non-blocking initial catch-up if decode engines are already warm.
++            for state in streams.values():
++                if self._stop_event.is_set():
++                    break
++                if state.replay_endpoint:
++                    self._replay_from(state, 0)
++
++            while not self._stop_event.is_set():
++                try:
++                    events = dict(poller.poll(self._poll_timeout_ms))
++                except zmq.ZMQError:
++                    if self._stop_event.is_set():
++                        break
++                    time.sleep(0.05)
++                    continue
++
++                for sock, flag in events.items():
++                    if not (flag & zmq.POLLIN):
++                        continue
++                    state = streams[sock]
++                    # Drain all queued messages on this socket without starving others.
++                    for _ in range(256):
++                        try:
++                            frames = sock.recv_multipart(zmq.NOBLOCK)
++                        except zmq.Again:
++                            break
++                        if len(frames) != 3:
++                            continue
++                        _topic, seq_bytes, payload = frames
++                        seq = int.from_bytes(seq_bytes, "big")
++
++                        if state.last_seq is None:
++                            if (
++                                seq > 0
++                                and state.replay_endpoint
++                                and not state.replayed_on_first_msg
++                            ):
++                                state.replayed_on_first_msg = True
++                                self._replay_from(state, 0)
++                                if (
++                                    state.last_seq is not None
++                                    and seq <= state.last_seq
++                                ):
++                                    continue
++                        elif seq < state.last_seq:
++                            # Engine restarted and sequence counter reset to 0.
++                            logger.info(
++                                "KVEvents seq reset (%d -> %d) on %s dp=%d; clearing cached blocks",
++                                state.last_seq,
++                                seq,
++                                state.backend_url,
++                                state.dp_rank,
++                            )
++                            self._index.on_all_blocks_cleared(
++                                state.backend_url, state.dp_rank
++                            )
++                            state.last_seq = None
++                        elif seq == state.last_seq:
++                            continue
++                        elif seq > state.last_seq + 1:
++                            if state.replay_endpoint:
++                                self._replay_from(state, state.last_seq + 1)
++                                if (
++                                    state.last_seq is not None
++                                    and seq <= state.last_seq
++                                ):
++                                    continue
++
++                        self._apply_batch(state, payload)
++                        state.last_seq = seq
++        finally:
++            self._ready_event.set()
++            for sock in list(streams):
++                try:
++                    poller.unregister(sock)
++                except Exception:
++                    pass
++                try:
++                    sock.close(linger=0)
++                except Exception:
++                    pass
+--- a/vllm_router/services/kv_events/tokenizer.py
++++ b/vllm_router/services/kv_events/tokenizer.py
+@@ -0,0 +1,529 @@
++# Copyright 2024-2025 The vLLM Production Stack Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""In-process fast tokenizer for KV-events prefix matching (no torch/transformers).
++
++For DeepSeek-V4.1 models this mirrors `vllm/tokenizers/deepseek_v41.py`,
++`vllm/entrypoints/openai/chat_completion/deepseek_thinking.py`, and
++`vllm/entrypoints/openai/chat_completion/protocol.py` so token IDs match the
++vLLM engine token-for-token.
++"""
++
++from __future__ import annotations
++
++import copy
++import json
++import os
++import uuid
++from collections.abc import Callable
++from typing import Any, Optional
++
++import regex as re
++import tokenizers
++
++from vllm_router.log import init_logger
++from vllm_router.services.kv_events.deepseek_v41_encoding import (
++    REASONING_EFFORT_MAPPINGS,
++    _tool_name_for_encoding,
++    encode_messages,
++    parse_tool_call_arguments,
++)
++
++logger = init_logger(__name__)
++
++_ESCAPE_OPEN = "\ue000"
++_ESCAPE_CLOSE = "\ue001"
++_ENCODER_KEYS = ("content_blocks", "updated_tools", "wo_eos", "_tool_references")
++
++_ASSISTANT_SPECIAL_TOKENS = frozenset(
++    {
++        "<｜ref｜>",
++        "<｜/ref｜>",
++        "<｜box｜>",
++        "<｜/box｜>",
++        "<｜point｜>",
++        "<｜/point｜>",
++        "<｜polygon｜>",
++        "<｜/polygon｜>",
++    }
++)
++
++_MULTIMODAL_PART_TYPES = frozenset(
++    {
++        "image_url",
++        "input_image",
++        "image",
++        "image_pil",
++        "image_embeds",
++        "audio_url",
++        "input_audio",
++        "video_url",
++        "video",
++    }
++)
++_MULTIMODAL_PART_KEYS = frozenset(
++    {"image_url", "input_image", "image", "audio_url", "input_audio", "video_url", "video"}
++)
++
++_FIM_BEGIN = "<｜fim▁begin｜>"
++_FIM_HOLE = "<｜fim▁hole｜>"
++_FIM_END = "<｜fim▁end｜>"
++
++_THINKING_TYPES = {"enabled": True, "disabled": False}
++_DEEPSEEK_V41_ARCHS = frozenset({"DeepseekV41ForCausalLM"})
++
++
++def _compile_added_tokens_pattern(tokens: list[str]) -> Optional[re.Pattern[str]]:
++    """Match the longest added token at each position using shared prefixes."""
++    if not tokens:
++        return None
++    trie: dict[str, Any] = {}
++    for token in tokens:
++        node = trie
++        for char in token:
++            node = node.setdefault(char, {})
++        node[""] = {}
++
++    def build(node: dict[str, Any]) -> str:
++        branches = [
++            re.escape(char) + build(child) for char, child in node.items() if char
++        ]
++        if not branches:
++            return ""
++        if "" in node:
++            return f"(?:{'|'.join(branches)})?"
++        return branches[0] if len(branches) == 1 else f"(?:{'|'.join(branches)})"
++
++    return re.compile(build(trie))
++
++
++def _make_escape(
++    added_tokens_re: Optional[re.Pattern[str]], nonce: str
++) -> Callable[[Any], Any]:
++    prefix = f"{_ESCAPE_OPEN}{nonce}:"
++
++    def escape(text: Any) -> Any:
++        if text is not None and not isinstance(text, str):
++            raise ValueError(f"DeepSeek V4.1 expects text, got {type(text).__name__}")
++        if added_tokens_re is None or text is None:
++            return text
++        return added_tokens_re.sub(
++            lambda m: f"{prefix}{m.group(0)}{_ESCAPE_CLOSE}", text
++        )
++
++    return escape
++
++
++def _escape_deep(value: Any, escape: Callable[[Any], Any]) -> Any:
++    if isinstance(value, dict):
++        return {
++            _escape_deep(k, escape): _escape_deep(v, escape)
++            for k, v in value.items()
++        }
++    if isinstance(value, list):
++        return [_escape_deep(v, escape) for v in value]
++    return escape(value) if isinstance(value, str) else value
++
++
++def _is_deferred(tool: dict[str, Any]) -> bool:
++    return bool(
++        tool.get("defer_loading") or tool.get("function", {}).get("defer_loading")
++    )
++
++
++def _tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
++    function = {
++        k: v
++        for k, v in tool["function"].items()
++        if k != "defer_loading" and v is not None
++    }
++    res: dict[str, Any] = {"type": "function", "function": function}
++    if tool.get("namespace") is not None:
++        res["namespace"] = tool["namespace"]
++    return res
++
++
++def _normalize_messages(
++    messages: list[dict[str, Any]],
++    escape: Callable[[Any], Any],
++    escape_assistant: Callable[[Any], Any],
++) -> Optional[list[dict[str, Any]]]:
++    """Mirror `vllm.tokenizers.deepseek_v41._normalize_messages`.
++
++    Returns None when multimodal content is encountered so the request falls
++    back cleanly to standard PD routing.
++    """
++    result: list[dict[str, Any]] = []
++    for original_message in messages:
++        if not isinstance(original_message, dict):
++            return None
++        result.append(dict(copy.deepcopy(original_message)))
++
++    for message in result:
++        for key in _ENCODER_KEYS:
++            message.pop(key, None)
++        message["_image_indices"] = []
++        role = message.get("role")
++        if role not in ("system", "developer", "user", "assistant", "tool"):
++            return None
++        if "reasoning" in message:
++            message["reasoning_content"] = message["reasoning"]
++
++        text_escape = escape_assistant if role == "assistant" else escape
++        if "reasoning_content" in message:
++            message["reasoning_content"] = text_escape(
++                message["reasoning_content"]
++            )
++        content = message.get("content")
++        if isinstance(content, list):
++            parts = []
++            tool_references = []
++            for block in content:
++                if not isinstance(block, dict):
++                    return None
++                part_type = block.get("type")
++                if part_type in _MULTIMODAL_PART_TYPES or any(
++                    k in block for k in _MULTIMODAL_PART_KEYS
++                ):
++                    return None
++                if part_type in ("text", "input_text", "output_text"):
++                    parts.append(text_escape(block.get("text", "")))
++                elif part_type == "tool_reference":
++                    parts.append(escape(block.get("name", "")))
++                    tool_references.append(block.get("name", ""))
++                else:
++                    return None
++            message["content"] = "\n\n".join(parts)
++            if tool_references:
++                message["_tool_references"] = tool_references
++        elif content is not None:
++            message["content"] = text_escape(content)
++
++        for tool_call in message.get("tool_calls") or []:
++            if not isinstance(tool_call, dict) or "function" not in tool_call:
++                return None
++            if tool_call.get("namespace") is not None:
++                tool_call["namespace"] = _escape_deep(
++                    tool_call["namespace"], escape
++                )
++            function = tool_call["function"]
++            if function.get("namespace") is not None:
++                function["namespace"] = _escape_deep(
++                    function["namespace"], escape
++                )
++            function["name"] = escape(function.get("name"))
++            function["arguments"] = _escape_deep(
++                parse_tool_call_arguments(function.get("arguments")), escape
++            )
++
++    return result
++
++
++def _add_updated_tool_schemas(
++    conversation: list[dict[str, Any]], tools: Optional[list[dict[str, Any]]]
++) -> list[dict[str, Any]]:
++    tools_by_name: dict[str, dict[str, Any]] = {}
++    for tool in tools or []:
++        tools_by_name[tool["function"]["name"]] = tool
++        fn = dict(tool["function"])
++        if tool.get("namespace") is not None:
++            fn["namespace"] = tool["namespace"]
++        tools_by_name[_tool_name_for_encoding(fn)] = tool
++    result: list[dict[str, Any]] = []
++    referenced: list[dict[str, Any]] = []
++    for message, next_message in zip(conversation, [*conversation[1:], {}]):
++        result.append(message)
++        names = message.pop("_tool_references", [])
++        for name in names if tools else []:
++            if name not in tools_by_name:
++                raise ValueError(f"tool_reference {name!r} not found in tools")
++            referenced.append(_tool_schema(tools_by_name[name]))
++        if referenced and next_message.get("role") not in ("user", "tool"):
++            result.append(
++                {"role": "system", "content": "", "updated_tools": referenced}
++            )
++            referenced = []
++    return result
++
++
++def _detect_mode(model_dir: str, added_vocab: dict[str, int], requested: str) -> str:
++    req = (requested or "auto").strip().lower()
++    if req in ("deepseek_v41", "plain"):
++        return req
++    cfg_path = os.path.join(model_dir, "config.json")
++    if os.path.isfile(cfg_path):
++        try:
++            with open(cfg_path, encoding="utf-8") as f:
++                cfg = json.load(f)
++            archs = cfg.get("architectures") or []
++            if any(a in _DEEPSEEK_V41_ARCHS for a in archs):
++                return "deepseek_v41"
++            if str(cfg.get("model_type", "")).lower() == "deepseek_v41":
++                return "deepseek_v41"
++        except Exception:
++            pass
++    if "<｜User｜>" in added_vocab and "<｜Assistant｜>" in added_vocab:
++        return "deepseek_v41"
++    return "plain"
++
++
++class RouterTokenizer:
++    """Thread-safe in-process tokenizer backed by Rust `tokenizers`."""
++
++    def __init__(self, path: str, mode: str = "auto") -> None:
++        if os.path.isdir(path):
++            model_dir = path
++            tok_file = os.path.join(path, "tokenizer.json")
++        else:
++            model_dir = os.path.dirname(path)
++            tok_file = path
++
++        if not os.path.isfile(tok_file):
++            raise FileNotFoundError(f"tokenizer.json not found at {tok_file}")
++
++        with open(tok_file, encoding="utf-8") as f:
++            raw_spec = json.load(f)
++
++        raw_spec["truncation"] = None
++        raw_spec["padding"] = None
++        self._tok = tokenizers.Tokenizer.from_str(json.dumps(raw_spec))
++
++        added_vocab: dict[str, int] = {
++            t["content"]: int(t["id"])
++            for t in raw_spec.get("added_tokens", [])
++            if "content" in t and "id" in t
++        }
++        self._added_vocab = added_vocab
++        self._mode = _detect_mode(model_dir, added_vocab, mode)
++
++        plain_spec = dict(raw_spec)
++        plain_spec["added_tokens"] = []
++        self._plain_tok = tokenizers.Tokenizer.from_str(json.dumps(plain_spec))
++
++        if self._mode == "deepseek_v41":
++            self._added_tokens_re = _compile_added_tokens_pattern(
++                list(added_vocab)
++            )
++            self._assistant_tokens_re = _compile_added_tokens_pattern(
++                [t for t in added_vocab if t not in _ASSISTANT_SPECIAL_TOKENS]
++            )
++        else:
++            self._added_tokens_re = None
++            self._assistant_tokens_re = None
++
++        logger.info(
++            "Loaded router tokenizer from %s (mode=%s, added_tokens=%d)",
++            tok_file,
++            self._mode,
++            len(added_vocab),
++        )
++
++    @property
++    def mode(self) -> str:
++        return self._mode
++
++    def encode_deepseek_v41_chat(
++        self,
++        messages: list[dict[str, Any]],
++        *,
++        tools: Optional[list[dict[str, Any]]] = None,
++        kwargs: Optional[dict[str, Any]] = None,
++    ) -> Optional[list[int]]:
++        """Render and tokenize DeepSeek-V4.1 chat messages into exact token IDs."""
++        if not messages:
++            return None
++        kw = dict(kwargs or {})
++
++        nonce = uuid.uuid4().hex
++        escape = _make_escape(self._added_tokens_re, nonce)
++        escape_assistant = _make_escape(self._assistant_tokens_re, nonce)
++        conversation = _normalize_messages(messages, escape, escape_assistant)
++        if conversation is None:
++            return None
++
++        conversation = _add_updated_tool_schemas(conversation, tools)
++        listed = [_tool_schema(t) for t in tools or [] if not _is_deferred(t)]
++        if tools and not listed:
++            return None
++        if listed:
++            system = next(
++                (
++                    m
++                    for m in conversation
++                    if m["role"] == "system" and "updated_tools" not in m
++                ),
++                None,
++            )
++            if system is None:
++                system = {"role": "system", "content": ""}
++                conversation.insert(0, system)
++            system["tools"] = listed
++
++        for message in conversation:
++            for key in ("tools", "updated_tools", "response_format"):
++                if key in message:
++                    message[key] = _escape_deep(message[key], escape)
++
++        thinking = bool(kw.get("thinking") or kw.get("enable_thinking"))
++        if "thinking" not in kw and "enable_thinking" not in kw:
++            thinking = True
++        effort = kw.get("reasoning_effort")
++        if effort == "none":
++            thinking = False
++            effort = None
++        if effort is None:
++            effort = "high"
++        if effort == "xhigh":
++            effort = "max"
++        if not (
++            (type(effort) is int and 1 <= effort <= 100)
++            or (isinstance(effort, str) and effort in REASONING_EFFORT_MAPPINGS)
++        ):
++            return None
++
++        prompt = encode_messages(
++            conversation,
++            thinking_mode="thinking" if thinking else "chat",
++            drop_thinking=kw.get("drop_thinking", True),
++            reasoning_effort=effort,
++            image_order=[],
++            add_generation_prompt=kw.get("add_generation_prompt", True),
++            continue_final_message=kw.get("continue_final_message", False),
++        )
++
++        if nonce not in prompt:
++            return self._tok.encode(prompt, add_special_tokens=False).ids
++
++        sentinel_re = re.compile(
++            f"{_ESCAPE_OPEN}{nonce}:(.*?){_ESCAPE_CLOSE}", re.DOTALL
++        )
++        assert self._added_tokens_re is not None
++        regions: list[str] = []
++        special_ids: list[int] = []
++        run: list[str] = []
++        for index, part in enumerate(sentinel_re.split(prompt)):
++            if index % 2:
++                run.append(part)
++                continue
++            pos = 0
++            for m in self._added_tokens_re.finditer(part):
++                run.append(part[pos : m.start()])
++                regions.append("".join(run))
++                run.clear()
++                special_ids.append(self._added_vocab[m.group(0)])
++                pos = m.end()
++            run.append(part[pos:])
++        regions.append("".join(run))
++
++        encodings = self._plain_tok.encode_batch_fast(
++            regions, add_special_tokens=False
++        )
++        ids: list[int] = []
++        for encoding, special_id in zip(encodings, special_ids):
++            ids.extend(encoding.ids)
++            ids.append(special_id)
++        ids.extend(encodings[-1].ids)
++        return ids
++
++    def tokenize_request(
++        self, request_json: dict[str, Any], endpoint: str = ""
++    ) -> Optional[list[int]]:
++        """Tokenize an OpenAI request payload into exact prompt token IDs, or None."""
++        if not isinstance(request_json, dict):
++            return None
++        ep = endpoint.rstrip("/")
++        if ep == "/v1/responses":
++            return None
++
++        try:
++            if "messages" in request_json:
++                if self._mode != "deepseek_v41":
++                    return None
++                messages = request_json.get("messages")
++                if not isinstance(messages, list) or not messages:
++                    return None
++                raw_ctk = request_json.get("chat_template_kwargs")
++                if raw_ctk is not None and not isinstance(raw_ctk, dict):
++                    return None
++                ctk: dict[str, Any] = dict(raw_ctk or {})
++
++                # Mirror `apply_deepseek_thinking` (runs before `build_chat_params`).
++                if "thinking" in request_json:
++                    val = request_json["thinking"]
++                    kind = val.get("type") if isinstance(val, dict) else None
++                    if kind not in _THINKING_TYPES:
++                        return None
++                    if "thinking" not in ctk and "enable_thinking" not in ctk:
++                        ctk["thinking"] = ctk["enable_thinking"] = _THINKING_TYPES[
++                            kind
++                        ]
++
++                # Mirror `ChatCompletionRequest.build_chat_params`.
++                reasoning_effort = request_json.get("reasoning_effort")
++                if reasoning_effort is not None:
++                    if "enable_thinking" not in ctk:
++                        ctk["enable_thinking"] = reasoning_effort != "none"
++                    ctk.setdefault("reasoning_effort", reasoning_effort)
++
++                if "add_generation_prompt" in request_json:
++                    ctk.setdefault(
++                        "add_generation_prompt",
++                        bool(request_json["add_generation_prompt"]),
++                    )
++                if "continue_final_message" in request_json:
++                    ctk.setdefault(
++                        "continue_final_message",
++                        bool(request_json["continue_final_message"]),
++                    )
++
++                tools = request_json.get("tools")
++                if tools is not None and not isinstance(tools, list):
++                    return None
++                return self.encode_deepseek_v41_chat(
++                    messages, tools=tools, kwargs=ctk
++                )
++
++            if "prompt" in request_json:
++                prompt = request_json.get("prompt")
++                add_special = bool(request_json.get("add_special_tokens", True))
++                suffix = request_json.get("suffix")
++                if isinstance(prompt, str):
++                    if suffix is not None and self._mode == "deepseek_v41":
++                        prompt = f"{_FIM_BEGIN}{prompt}{_FIM_HOLE}{suffix}{_FIM_END}"
++                    return self._tok.encode(
++                        prompt, add_special_tokens=add_special
++                    ).ids
++                if isinstance(prompt, list):
++                    if not prompt:
++                        return []
++                    if all(isinstance(x, int) for x in prompt):
++                        return list(prompt)
++                    if len(prompt) == 1 and isinstance(prompt[0], str):
++                        text = prompt[0]
++                        if suffix is not None and self._mode == "deepseek_v41":
++                            text = f"{_FIM_BEGIN}{text}{_FIM_HOLE}{suffix}{_FIM_END}"
++                        return self._tok.encode(
++                            text, add_special_tokens=add_special
++                        ).ids
++                    if (
++                        len(prompt) == 1
++                        and isinstance(prompt[0], list)
++                        and all(isinstance(y, int) for y in prompt[0])
++                    ):
++                        return list(prompt[0])
++                return None
++        except Exception as exc:
++            logger.debug("Router tokenization fell back to standard PD: %s", exc)
++            return None
++
++        return None
+--- a/vllm_router/services/request_service/request.py
++++ b/vllm_router/services/request_service/request.py
+@@ -13,6 +13,7 @@
+ # limitations under the License.
+ 
+ import asyncio
++import contextlib
+ import json
+ import os
+ import time
+@@ -39,6 +40,7 @@
+     SessionRouter,
+ )
+ from vllm_router.service_discovery import get_service_discovery
++from vllm_router.services.kv_events import get_kv_events_router
+ from vllm_router.services.request_service.rewriter import (
+     get_request_rewriter,
+     is_request_rewriter_initialized,
+@@ -1077,13 +1079,19 @@
+ 
+ 
+ async def send_request_to_decode(
+-    client: aiohttp.ClientSession, endpoint: str, req_data: dict, request_id: str
++    client: aiohttp.ClientSession,
++    endpoint: str,
++    req_data: dict,
++    request_id: str,
++    extra_headers: Optional[dict[str, str]] = None,
+ ):
+     """Asynchronously stream the response from a service using a persistent client."""
+     headers = {
+         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
+         "X-Request-Id": request_id,
+     }
++    if extra_headers:
++        headers.update(extra_headers)
+ 
+     async with client.post(endpoint, json=req_data, headers=headers) as response:
+         response.raise_for_status()
+@@ -1455,16 +1463,50 @@
+ 
+     st = time.time()
+     prefill_stream = None
++    kv_router = get_kv_events_router()
++    decode_url = str(request.app.state.decode_client._base_url).rstrip("/")
++    decode_extra_headers: Optional[dict[str, str]] = None
++    kv_target_dp: Optional[int] = None
++    sjf_tokens_hint: Optional[int] = None
++
+     bypass_prefill, est_tokens, min_tokens = _should_bypass_prefill(orig_request_json)
+     if bypass_prefill:
+         prefill_usage = None
+         et = st
+         request_json = orig_request_json
++        if kv_router is not None:
++            kv_router.record_short_bypass()
+         logger.info(
+             f"Bypassing prefill for short request {_log_safe(request_id)} "
+             f"(est_tokens={est_tokens} < min_tokens={min_tokens})"
+         )
+     else:
++        sjf_tokens_hint = est_tokens
++        if kv_router is not None:
++            kv_decision = await kv_router.evaluate_request(
++                decode_url, orig_request_json, endpoint
++            )
++            if kv_decision is not None:
++                kv_target_dp = kv_decision.target_dp_rank
++                if kv_target_dp is not None:
++                    decode_extra_headers = {
++                        "X-data-parallel-rank": str(kv_target_dp)
++                    }
++                if kv_decision.bypass_prefill:
++                    bypass_prefill = True
++                    prefill_usage = None
++                    et = st
++                    request_json = orig_request_json
++                    logger.info(
++                        f"Bypassing prefill for KV-hit request {_log_safe(request_id)} "
++                        f"(matched={kv_decision.matched_tokens}/{kv_decision.total_tokens}, "
++                        f"uncached={kv_decision.uncached_tokens} < {kv_router.bypass_threshold}, "
++                        f"dp={kv_target_dp})"
++                    )
++                else:
++                    sjf_tokens_hint = kv_decision.uncached_tokens
++
++    if not bypass_prefill:
+         # Prepare prefill request: set max_tokens=1 and remove max_completion_tokens
+         # (max_completion_tokens takes precedence over max_tokens in OpenAI API,
+         # so we must remove it to ensure prefill generates only 1 token)
+@@ -1475,7 +1517,7 @@
+             # Without this the prefill hop generates the whole answer, the router
+             # waits for it, and the decode hop then regenerates it from scratch.
+             request_json["max_output_tokens"] = 1
+-        sjf_prio = _prefill_sjf_priority(orig_request_json, est_tokens)
++        sjf_prio = _prefill_sjf_priority(orig_request_json, sjf_tokens_hint)
+         if sjf_prio is not None:
+             request_json["priority"] = sjf_prio
+ 
+@@ -1593,10 +1635,20 @@
+         body = bytearray()
+ 
+         async def read_decode_body():
+-            async for chunk in send_request_to_decode(
+-                request.app.state.decode_client, endpoint, request_json, request_id
+-            ):
+-                body.extend(chunk)
++            inflight_cm = (
++                kv_router.track_inflight(decode_url, kv_target_dp)
++                if kv_router is not None
++                else contextlib.nullcontext()
++            )
++            with inflight_cm:
++                async for chunk in send_request_to_decode(
++                    request.app.state.decode_client,
++                    endpoint,
++                    request_json,
++                    request_id,
++                    extra_headers=decode_extra_headers,
++                ):
++                    body.extend(chunk)
+ 
+         try:
+             await _await_or_disconnect(request, read_decode_body(), request_id, "decode")
+@@ -1716,15 +1768,25 @@
+                 f"Routing request {request_id} with session id None to {request.app.state.decode_client._base_url} at {curr_time}, process time = {curr_time - et:.4f}"
+             )
+         decode_started = time.time()
++        inflight_cm = (
++            kv_router.track_inflight(decode_url, kv_target_dp)
++            if kv_router is not None
++            else contextlib.nullcontext()
++        )
+         try:
+-            async for chunk in send_request_to_decode(
+-                request.app.state.decode_client, endpoint, request_json, request_id
+-            ):
+-                for event in merge_state.feed(chunk):
+-                    yield event
+-            tail = merge_state.flush()
+-            if tail:
+-                yield tail
++            with inflight_cm:
++                async for chunk in send_request_to_decode(
++                    request.app.state.decode_client,
++                    endpoint,
++                    request_json,
++                    request_id,
++                    extra_headers=decode_extra_headers,
++                ):
++                    for event in merge_state.feed(chunk):
++                        yield event
++                tail = merge_state.flush()
++                if tail:
++                    yield tail
+         except asyncio.CancelledError:
+             # Starlette (ASGI spec < 2.4) cancels the body iterator on
+             # http.disconnect; send_request_to_decode already closed the socket.

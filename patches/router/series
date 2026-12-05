@@ -4,3 +4,4 @@
 0004-stream-prefill-keep-alive.patch
 0005-short-prompt-bypass.patch
 0006-prefill-sjf-priority.patch
+0007-kv-events-aware-routing.patch
