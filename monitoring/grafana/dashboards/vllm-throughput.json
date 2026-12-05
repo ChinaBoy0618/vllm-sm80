@@ -1,6 +1,6 @@
 {
   "uid": "vllm-throughput",
-  "title": "vLLM 吞吐总览 (throughput overview)",
+  "title": "vLLM Throughput Overview",
   "tags": [
     "vllm"
   ],
@@ -123,36 +123,21 @@
   "panels": [
     {
       "id": 1,
-      "type": "text",
-      "title": "口径 / Accounting",
-      "gridPos": {
-        "x": 0,
-        "y": 0,
-        "w": 24,
-        "h": 4
-      },
-      "options": {
-        "mode": "markdown",
-        "content": "**PD 口径（避免重复计数）**：每个目标带 `role` 标签（`prefill` / `decode` / `unified`，由 `VLLM_METRICS_TARGETS` 名称推断或显式 `;role=`）。\nPD 对中 prefill 只生成 1 个 token、decode 会再次计入同一 prompt，因此：**生成 tokens/请求数 = 排除 role=prefill**；**用户 prompt tokens = 排除 role=decode**；\n`prompt 来源` 按 `vllm:prompt_tokens_by_source_total` 原样分 `local_compute`（真正计算）/ `local_cache_hit`（GPU 前缀缓存）/ `external_kv_transfer`（LMCache 或 PD 传输），这些是各实例实际工作量，PD 对中 decode 的 external 部分即 KV 传输量。\nspec decode：接受率 = accepted / draft tokens；每步平均产出 = 1 + accepted / drafts（含目标模型自身 1 token）。"
-      }
-    },
-    {
-      "id": 2,
       "type": "row",
-      "title": "总计 (按所选 server/role/instance 过滤)",
+      "title": "Overview (filtered by server / role / instance)",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 4,
+        "y": 0,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 3,
+      "id": 2,
       "type": "stat",
-      "title": "generation tokens/s",
+      "title": "Generation tokens/s",
       "description": "sum over role!=prefill",
       "datasource": {
         "type": "prometheus",
@@ -160,8 +145,8 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 5,
-        "w": 4,
+        "y": 1,
+        "w": 6,
         "h": 4
       },
       "targets": [
@@ -182,7 +167,7 @@
           "unit": "none",
           "color": {
             "mode": "fixed",
-            "fixedColor": "blue"
+            "fixedColor": "green"
           },
           "decimals": 1
         },
@@ -201,18 +186,18 @@
       }
     },
     {
-      "id": 4,
+      "id": 3,
       "type": "stat",
-      "title": "user prompt tokens/s",
+      "title": "Prompt tokens/s",
       "description": "sum over role!=decode",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
-        "x": 4,
-        "y": 5,
-        "w": 4,
+        "x": 6,
+        "y": 1,
+        "w": 6,
         "h": 4
       },
       "targets": [
@@ -252,18 +237,18 @@
       }
     },
     {
-      "id": 5,
+      "id": 4,
       "type": "stat",
-      "title": "prompt computed tokens/s",
+      "title": "Uncached prompt tokens/s",
       "description": "all roles, source=local_compute",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
-        "x": 8,
-        "y": 5,
-        "w": 4,
+        "x": 12,
+        "y": 1,
+        "w": 6,
         "h": 4
       },
       "targets": [
@@ -284,7 +269,74 @@
           "unit": "none",
           "color": {
             "mode": "fixed",
-            "fixedColor": "blue"
+            "fixedColor": "orange"
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Total cache hit rate",
+      "description": "cached / total user prompt tokens (role!=decode)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum(rate(vllm:prompt_tokens_cached_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__rate_interval])) / sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__rate_interval]))",
+          "legendFormat": "",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.5
+              },
+              {
+                "color": "green",
+                "value": 0.8
+              }
+            ]
           },
           "decimals": 1
         },
@@ -305,67 +357,16 @@
     {
       "id": 6,
       "type": "stat",
-      "title": "finished requests/s",
+      "title": "Running",
       "description": "",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
-        "x": 12,
+        "x": 0,
         "y": 5,
-        "w": 4,
-        "h": 4
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "sum(rate(vllm:request_success_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}[$__rate_interval]))",
-          "legendFormat": "",
-          "refId": "A",
-          "range": true,
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "reqps",
-          "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
-          },
-          "decimals": 2
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "values": false
-        },
-        "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "value"
-      }
-    },
-    {
-      "id": 7,
-      "type": "stat",
-      "title": "running",
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-        "x": 16,
-        "y": 5,
-        "w": 2,
+        "w": 3,
         "h": 4
       },
       "targets": [
@@ -386,7 +387,74 @@
           "unit": "short",
           "color": {
             "mode": "fixed",
-            "fixedColor": "blue"
+            "fixedColor": "super-light-blue"
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Waiting",
+      "description": "requests waiting for capacity (excludes async external KV fetch)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 3,
+        "y": 5,
+        "w": 3,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum(vllm:num_requests_waiting_by_reason{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",reason=\"capacity\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 8
+              }
+            ]
           },
           "decimals": 0
         },
@@ -407,16 +475,16 @@
     {
       "id": 8,
       "type": "stat",
-      "title": "waiting",
-      "description": "",
+      "title": "DSpark accepted len",
+      "description": "step-weighted tokens/step = 1 + accepted/drafts",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
-        "x": 18,
+        "x": 6,
         "y": 5,
-        "w": 2,
+        "w": 5,
         "h": 4
       },
       "targets": [
@@ -425,7 +493,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(vllm:num_requests_waiting{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"})",
+          "expr": "1 + sum(rate(vllm:spec_decode_num_accepted_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / sum(rate(vllm:spec_decode_num_drafts_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
           "legendFormat": "",
           "refId": "A",
           "range": true,
@@ -434,12 +502,12 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "color": {
             "mode": "fixed",
-            "fixedColor": "blue"
+            "fixedColor": "purple"
           },
-          "decimals": 0
+          "decimals": 2
         },
         "overrides": []
       },
@@ -458,14 +526,14 @@
     {
       "id": 9,
       "type": "stat",
-      "title": "targets up",
-      "description": "",
+      "title": "DSpark mean K",
+      "description": "step-weighted adaptive verified K = verified_tokens/drafts",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
-        "x": 20,
+        "x": 11,
         "y": 5,
         "w": 4,
         "h": 4
@@ -476,7 +544,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(up{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}) / count(up{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"})",
+          "expr": "sum(rate(vllm:spec_decode_num_verified_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / sum(rate(vllm:spec_decode_num_drafts_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
           "legendFormat": "",
           "refId": "A",
           "range": true,
@@ -485,12 +553,12 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "none",
           "color": {
             "mode": "fixed",
-            "fixedColor": "blue"
+            "fixedColor": "semi-dark-purple"
           },
-          "decimals": 0
+          "decimals": 2
         },
         "overrides": []
       },
@@ -509,8 +577,142 @@
     {
       "id": 10,
       "type": "stat",
-      "title": "generation tokens (range)",
-      "description": "dashboard time range",
+      "title": "GPU KV usage",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 15,
+        "y": 5,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "max(vllm:kv_cache_usage_perc{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.75
+              },
+              {
+                "color": "red",
+                "value": 0.9
+              }
+            ]
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 11,
+      "type": "stat",
+      "title": "LMCache L1 usage",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 19,
+        "y": 5,
+        "w": 5,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "max(lmcache_mp_l1_usage_ratio{job=\"lmcache\",server=~\"$server\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.85
+              },
+              {
+                "color": "red",
+                "value": 0.95
+              }
+            ]
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "Generation tokens",
+      "description": "total over dashboard time range (role!=prefill)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -539,7 +741,7 @@
           "unit": "short",
           "color": {
             "mode": "fixed",
-            "fixedColor": "blue"
+            "fixedColor": "green"
           }
         },
         "overrides": []
@@ -552,15 +754,15 @@
           "values": false
         },
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "textMode": "value"
       }
     },
     {
-      "id": 11,
+      "id": 13,
       "type": "stat",
-      "title": "user prompt tokens (range)",
-      "description": "",
+      "title": "User prompt tokens",
+      "description": "total over dashboard time range (role!=decode)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -602,15 +804,15 @@
           "values": false
         },
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "textMode": "value"
       }
     },
     {
-      "id": 12,
+      "id": 14,
       "type": "stat",
-      "title": "prompt cached tokens (range)",
-      "description": "local + external cache, role!=decode",
+      "title": "Cached prompt tokens",
+      "description": "local + external cache over dashboard time range (role!=decode)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -639,7 +841,7 @@
           "unit": "short",
           "color": {
             "mode": "fixed",
-            "fixedColor": "blue"
+            "fixedColor": "light-blue"
           }
         },
         "overrides": []
@@ -652,15 +854,15 @@
           "values": false
         },
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "textMode": "value"
       }
     },
     {
-      "id": 13,
+      "id": 15,
       "type": "stat",
-      "title": "finished requests (range)",
-      "description": "",
+      "title": "Finished requests",
+      "description": "total over dashboard time range (role!=prefill)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -702,15 +904,15 @@
           "values": false
         },
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "textMode": "value"
       }
     },
     {
-      "id": 14,
+      "id": 16,
       "type": "stat",
-      "title": "GPU prefix-cache hit (range)",
-      "description": "",
+      "title": "Min GPU free VRAM",
+      "description": "min free VRAM across GPUs (<200 MiB red, <320 MiB yellow)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -727,21 +929,37 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(increase(vllm:prefix_cache_hits_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__range])) / sum(increase(vllm:prefix_cache_queries_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__range]))",
+          "expr": "min(nvidia_smi_memory_free_bytes{job=\"gpu\",server=~\"$server\"})",
           "legendFormat": "",
           "refId": "A",
-          "range": false,
-          "instant": true
+          "range": true,
+          "instant": false
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "bytes",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
+            "mode": "thresholds"
           },
-          "decimals": 1
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 209715200
+              },
+              {
+                "color": "green",
+                "value": 335544320
+              }
+            ]
+          },
+          "decimals": 0
         },
         "overrides": []
       },
@@ -758,9 +976,9 @@
       }
     },
     {
-      "id": 15,
+      "id": 17,
       "type": "stat",
-      "title": "external (LMCache) hit (range)",
+      "title": "Targets up",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -778,21 +996,37 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(increase(vllm:external_prefix_cache_hits_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__range])) / sum(increase(vllm:external_prefix_cache_queries_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__range]))",
+          "expr": "sum(up{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}) / count(up{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"})",
           "legendFormat": "",
           "refId": "A",
-          "range": false,
-          "instant": true
+          "range": true,
+          "instant": false
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "percentunit",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
+            "mode": "thresholds"
           },
-          "decimals": 1
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.5
+              },
+              {
+                "color": "green",
+                "value": 0.99
+              }
+            ]
+          },
+          "decimals": 0
         },
         "overrides": []
       },
@@ -804,14 +1038,14 @@
           "values": false
         },
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "textMode": "value"
       }
     },
     {
-      "id": 16,
+      "id": 18,
       "type": "row",
-      "title": "吞吐 (各实例 + total)",
+      "title": "Core Metrics (Throughput · Cache · Concurrency · DSpark)",
       "collapsed": false,
       "gridPos": {
         "x": 0,
@@ -822,9 +1056,9 @@
       "panels": []
     },
     {
-      "id": 17,
+      "id": 19,
       "type": "timeseries",
-      "title": "generation tokens/s",
+      "title": "Generation tokens/s",
       "description": "per instance (all roles); total excludes role=prefill",
       "datasource": {
         "type": "prometheus",
@@ -834,7 +1068,7 @@
         "x": 0,
         "y": 14,
         "w": 12,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -866,8 +1100,10 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
@@ -903,7 +1139,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -917,10 +1153,10 @@
       }
     },
     {
-      "id": 18,
+      "id": 20,
       "type": "timeseries",
-      "title": "prompt tokens/s",
-      "description": "per instance (all roles); total excludes role=decode",
+      "title": "Prompt tokens/s breakdown (Uncached + LMCache L2/L1 + GPU cache)",
+      "description": "exact additive stacked breakdown of user prompt tokens/s (role!=decode): uncached + LMCache L2 + LMCache L1 + GPU cache = total",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -929,7 +1165,7 @@
         "x": 12,
         "y": 14,
         "w": 12,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -937,8 +1173,8 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum by (instance) (rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}}",
+          "expr": "sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\",source=\"local_compute\"}[$__rate_interval]))",
+          "legendFormat": "uncached (local_compute)",
           "refId": "A",
           "range": true,
           "instant": false
@@ -948,8 +1184,394 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__rate_interval]))",
-          "legendFormat": "total",
+          "expr": "(sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\",source=\"external_kv_transfer\"}[$__rate_interval]))) * ((sum(rate(lmcache_mp_lookup_hit_l2_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / clamp_min(sum(rate(lmcache_mp_lookup_hit_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])), 1)) or vector(0))",
+          "legendFormat": "LMCache L2 (NVMe)",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "(sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\",source=\"external_kv_transfer\"}[$__rate_interval]))) * (1 - ((sum(rate(lmcache_mp_lookup_hit_l2_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / clamp_min(sum(rate(lmcache_mp_lookup_hit_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])), 1)) or vector(0)))",
+          "legendFormat": "LMCache L1 (RAM)",
+          "refId": "C",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\",source=\"local_cache_hit\"}[$__rate_interval]))",
+          "legendFormat": "GPU cache",
+          "refId": "D",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "fillOpacity": 85,
+            "gradientMode": "none",
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "uncached (local_compute)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F2495C"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "LMCache L2 (NVMe)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#FF9830"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "LMCache L1 (RAM)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#5794F2"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU cache"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#73BF69"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Cache hit rate (Total / GPU / LMCache L1 & L2)",
+      "description": "total user cache hit rate + GPU prefix cache + LMCache L1/L2 lookup hit rates",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum(rate(vllm:prompt_tokens_cached_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__rate_interval])) / sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__rate_interval]))",
+          "legendFormat": "total cache hit",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(vllm:prefix_cache_hits_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / sum by (instance) (rate(vllm:prefix_cache_queries_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} GPU cache",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(lmcache_mp_lookup_hit_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / sum by (instance) (rate(lmcache_mp_lookup_requested_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} LMCache total",
+          "refId": "C",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(lmcache_mp_lookup_hit_l1_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / sum by (instance) (rate(lmcache_mp_lookup_requested_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} LMCache L1",
+          "refId": "D",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(lmcache_mp_lookup_hit_l2_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / sum by (instance) (rate(lmcache_mp_lookup_requested_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} LMCache L2",
+          "refId": "E",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          },
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "total cache hit"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 3
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "mode": "none"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Running / Waiting requests",
+      "description": "running requests and capacity-queued waiting requests (excludes async KV fetch)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (vllm:num_requests_running{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"})",
+          "legendFormat": "{{instance}} running",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (vllm:num_requests_waiting_by_reason{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",reason=\"capacity\"})",
+          "legendFormat": "{{instance}} waiting",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "total"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 3
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "mode": "none"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "DSpark mean accepted length & mean K (step-weighted)",
+      "description": "step-weighted: mean accepted len = 1 + accepted/drafts; mean K = verified_tokens/drafts",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 34,
+        "w": 12,
+        "h": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "1 + sum by (instance) (rate(vllm:spec_decode_num_accepted_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_drafts_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} mean accepted len (tok/step)",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_drafts_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} mean K (verified)",
           "refId": "B",
           "range": true,
           "instant": false
@@ -961,8 +1583,350 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          },
+          "decimals": 2
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "total"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 3
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "mode": "none"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "DSpark acceptance rate by draft position (pos 1..5)",
+      "description": "per-position acceptance = accepted_per_pos / verified_per_pos (accurate under adaptive K)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 34,
+        "w": 12,
+        "h": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(vllm:spec_decode_num_accepted_tokens_per_pos_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",position=\"0\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_per_pos_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",position=\"0\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} pos 1",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(vllm:spec_decode_num_accepted_tokens_per_pos_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",position=\"1\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_per_pos_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",position=\"1\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} pos 2",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(vllm:spec_decode_num_accepted_tokens_per_pos_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",position=\"2\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_per_pos_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",position=\"2\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} pos 3",
+          "refId": "C",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(vllm:spec_decode_num_accepted_tokens_per_pos_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",position=\"3\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_per_pos_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",position=\"3\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} pos 4",
+          "refId": "D",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(vllm:spec_decode_num_accepted_tokens_per_pos_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",position=\"4\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_per_pos_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",position=\"4\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} pos 5",
+          "refId": "E",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          },
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "total"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 3
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "mode": "none"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 25,
+      "type": "row",
+      "title": "KV Pool Usage (GPU + LMCache)",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 44,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "KV pool usage (GPU KV + LMCache L1)",
+      "description": "GPU KV pool usage ratio + LMCache L1 RAM pool usage ratio",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 45,
+        "w": 12,
+        "h": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "max by (instance) (vllm:kv_cache_usage_perc{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"})",
+          "legendFormat": "GPU KV {{instance}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "max by (instance) (lmcache_mp_l1_usage_ratio{job=\"lmcache\",server=~\"$server\"})",
+          "legendFormat": "LMCache L1 {{instance}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          },
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "total"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 3
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "mode": "none"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "LMCache L1 / L2 capacity used",
+      "description": "LMCache L1 RAM and L2 NVMe storage bytes used",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 45,
+        "w": 12,
+        "h": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "max by (instance) (lmcache_mp_l1_memory_usage_bytes{job=\"lmcache\",server=~\"$server\"})",
+          "legendFormat": "{{instance}} L1 RAM",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "max by (instance) (lmcache_mp_l2_usage_bytes{job=\"lmcache\",server=~\"$server\"})",
+          "legendFormat": "{{instance}} L2 NVMe",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
@@ -998,7 +1962,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -1012,9 +1976,22 @@
       }
     },
     {
-      "id": 19,
+      "id": 28,
+      "type": "row",
+      "title": "Throughput Details (per instance)",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 55,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 29,
       "type": "timeseries",
-      "title": "prompt tokens/s by source",
+      "title": "Prompt tokens/s by source (stacked per instance)",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -1022,9 +1999,9 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 22,
+        "y": 56,
         "w": 12,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -1045,7 +2022,9 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "fillOpacity": 85,
+            "gradientMode": "none",
             "lineWidth": 1,
             "showPoints": "never",
             "spanNulls": false,
@@ -1082,7 +2061,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -1096,9 +2075,9 @@
       }
     },
     {
-      "id": 20,
+      "id": 30,
       "type": "timeseries",
-      "title": "finished requests/s",
+      "title": "Finished requests/s",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -1106,9 +2085,9 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 22,
+        "y": 56,
         "w": 12,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -1151,8 +2130,10 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
@@ -1188,7 +2169,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -1202,19 +2183,19 @@
       }
     },
     {
-      "id": 21,
+      "id": 31,
       "type": "timeseries",
-      "title": "running / waiting requests",
-      "description": "",
+      "title": "Per-request decode speed (tok/s/req)",
+      "description": "generation tokens/s divided by running requests",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
         "x": 0,
-        "y": 30,
-        "w": 12,
-        "h": 8
+        "y": 66,
+        "w": 8,
+        "h": 10
       },
       "targets": [
         {
@@ -1222,103 +2203,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum by (instance) (vllm:num_requests_running{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"})",
-          "legendFormat": "{{instance}} running",
-          "refId": "A",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "sum by (instance) (vllm:num_requests_waiting{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"})",
-          "legendFormat": "{{instance}} waiting",
-          "refId": "B",
-          "range": true,
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none"
-            }
-          },
-          "decimals": 0
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "total"
-            },
-            "properties": [
-              {
-                "id": "custom.lineWidth",
-                "value": 3
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "custom.stacking",
-                "value": {
-                  "mode": "none"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 22,
-      "type": "timeseries",
-      "title": "KV cache usage",
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-        "x": 12,
-        "y": 30,
-        "w": 12,
-        "h": 8
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "max by (instance) (vllm:kv_cache_usage_perc{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"})",
+          "expr": "sum by (instance) (rate(vllm:generation_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}[$__rate_interval])) / clamp_min(sum by (instance) (vllm:num_requests_running{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}), 1)",
           "legendFormat": "{{instance}}",
           "refId": "A",
           "range": true,
@@ -1327,19 +2212,21 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "none",
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
               "mode": "none"
             }
           },
-          "max": 1
+          "decimals": 1
         },
         "overrides": [
           {
@@ -1369,7 +2256,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -1383,117 +2270,19 @@
       }
     },
     {
-      "id": 23,
-      "type": "row",
-      "title": "缓存命中",
-      "collapsed": false,
-      "gridPos": {
-        "x": 0,
-        "y": 38,
-        "w": 24,
-        "h": 1
-      },
-      "panels": []
-    },
-    {
-      "id": 24,
+      "id": 32,
       "type": "timeseries",
-      "title": "GPU prefix-cache hit rate",
+      "title": "External (LMCache / KV connector) hit rate (vLLM view)",
       "description": "",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
-        "x": 0,
-        "y": 39,
-        "w": 12,
-        "h": 8
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "sum by (instance) (rate(vllm:prefix_cache_hits_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / sum by (instance) (rate(vllm:prefix_cache_queries_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}}",
-          "refId": "A",
-          "range": true,
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percentunit",
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none"
-            }
-          },
-          "max": 1
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "total"
-            },
-            "properties": [
-              {
-                "id": "custom.lineWidth",
-                "value": 3
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "custom.stacking",
-                "value": {
-                  "mode": "none"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 25,
-      "type": "timeseries",
-      "title": "external (LMCache / KV connector) hit rate",
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-        "x": 12,
-        "y": 39,
-        "w": 12,
-        "h": 8
+        "x": 8,
+        "y": 66,
+        "w": 8,
+        "h": 10
       },
       "targets": [
         {
@@ -1514,8 +2303,10 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
@@ -1552,7 +2343,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -1566,20 +2357,107 @@
       }
     },
     {
-      "id": 26,
+      "id": 33,
+      "type": "timeseries",
+      "title": "DSpark overall draft acceptance (accepted / verified)",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 66,
+        "w": 8,
+        "h": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(vllm:spec_decode_num_accepted_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          },
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "total"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 3
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "mode": "none"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 34,
       "type": "row",
-      "title": "延迟 (各实例)",
+      "title": "Latency (per instance)",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 47,
+        "y": 76,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 27,
+      "id": 35,
       "type": "timeseries",
       "title": "TTFT p50 / p90 / p99",
       "description": "",
@@ -1589,9 +2467,9 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 48,
+        "y": 77,
         "w": 12,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -1634,8 +2512,10 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
@@ -1671,7 +2551,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -1685,7 +2565,7 @@
       }
     },
     {
-      "id": 28,
+      "id": 36,
       "type": "timeseries",
       "title": "ITL (inter-token) p50 / p90 / p99",
       "description": "",
@@ -1695,9 +2575,9 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 48,
+        "y": 77,
         "w": 12,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -1740,8 +2620,10 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
@@ -1777,7 +2659,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -1791,7 +2673,7 @@
       }
     },
     {
-      "id": 29,
+      "id": 37,
       "type": "timeseries",
       "title": "E2E request latency p50 / p90 / p99",
       "description": "",
@@ -1801,9 +2683,9 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 56,
+        "y": 87,
         "w": 12,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -1846,8 +2728,10 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
@@ -1883,7 +2767,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -1897,9 +2781,9 @@
       }
     },
     {
-      "id": 30,
+      "id": 38,
       "type": "timeseries",
-      "title": "queue time p50 / p90 / p99",
+      "title": "Queue time p50 / p90 / p99",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -1907,9 +2791,9 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 56,
+        "y": 87,
         "w": 12,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -1952,8 +2836,10 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
@@ -1989,7 +2875,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -2003,290 +2889,22 @@
       }
     },
     {
-      "id": 31,
+      "id": 39,
       "type": "row",
-      "title": "Speculative decoding (MTP / DFlash / DSpark)",
+      "title": "Cumulative Token Totals",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 64,
+        "y": 97,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 32,
+      "id": 40,
       "type": "timeseries",
-      "title": "draft acceptance rate",
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-        "x": 0,
-        "y": 65,
-        "w": 8,
-        "h": 8
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "sum by (instance) (rate(vllm:spec_decode_num_accepted_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_draft_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}}",
-          "refId": "A",
-          "range": true,
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percentunit",
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none"
-            }
-          },
-          "max": 1
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "total"
-            },
-            "properties": [
-              {
-                "id": "custom.lineWidth",
-                "value": 3
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "custom.stacking",
-                "value": {
-                  "mode": "none"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 33,
-      "type": "timeseries",
-      "title": "tokens per decode step (1 + accepted/drafts)",
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-        "x": 8,
-        "y": 65,
-        "w": 8,
-        "h": 8
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "1 + sum by (instance) (rate(vllm:spec_decode_num_accepted_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_drafts_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}}",
-          "refId": "A",
-          "range": true,
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none"
-            }
-          },
-          "decimals": 2
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "total"
-            },
-            "properties": [
-              {
-                "id": "custom.lineWidth",
-                "value": 3
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "custom.stacking",
-                "value": {
-                  "mode": "none"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 34,
-      "type": "timeseries",
-      "title": "acceptance by draft position",
-      "description": "",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-        "x": 16,
-        "y": 65,
-        "w": 8,
-        "h": 8
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "sum by (instance, position) (rate(vllm:spec_decode_num_accepted_tokens_per_pos_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / on (instance) group_left sum by (instance) (rate(vllm:spec_decode_num_drafts_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}} pos {{position}}",
-          "refId": "A",
-          "range": true,
-          "instant": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percentunit",
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none"
-            }
-          },
-          "max": 1
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "total"
-            },
-            "properties": [
-              {
-                "id": "custom.lineWidth",
-                "value": 3
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "custom.stacking",
-                "value": {
-                  "mode": "none"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 35,
-      "type": "row",
-      "title": "累计 token 统计",
-      "collapsed": false,
-      "gridPos": {
-        "x": 0,
-        "y": 73,
-        "w": 24,
-        "h": 1
-      },
-      "panels": []
-    },
-    {
-      "id": 36,
-      "type": "timeseries",
-      "title": "generation tokens per hour",
+      "title": "Generation tokens per hour",
       "description": "role!=prefill",
       "datasource": {
         "type": "prometheus",
@@ -2294,9 +2912,9 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 74,
+        "y": 98,
         "w": 8,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -2318,7 +2936,9 @@
           "min": 0,
           "custom": {
             "drawStyle": "bars",
-            "fillOpacity": 60,
+            "lineInterpolation": "linear",
+            "fillOpacity": 85,
+            "gradientMode": "none",
             "lineWidth": 1,
             "showPoints": "never",
             "spanNulls": false,
@@ -2355,7 +2975,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -2369,9 +2989,9 @@
       }
     },
     {
-      "id": 37,
+      "id": 41,
       "type": "timeseries",
-      "title": "generation tokens per day (last 30d)",
+      "title": "Generation tokens per day (last 30d)",
       "description": "fixed 30d window, 1d steps; role!=prefill",
       "datasource": {
         "type": "prometheus",
@@ -2379,9 +2999,9 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 74,
+        "y": 98,
         "w": 8,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -2403,7 +3023,9 @@
           "min": 0,
           "custom": {
             "drawStyle": "bars",
-            "fillOpacity": 60,
+            "lineInterpolation": "linear",
+            "fillOpacity": 85,
+            "gradientMode": "none",
             "lineWidth": 1,
             "showPoints": "never",
             "spanNulls": false,
@@ -2440,7 +3062,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -2455,9 +3077,9 @@
       "timeFrom": "30d"
     },
     {
-      "id": 38,
+      "id": 42,
       "type": "timeseries",
-      "title": "user prompt tokens per day (last 30d)",
+      "title": "User prompt tokens per day (last 30d)",
       "description": "fixed 30d window, 1d steps; role!=decode",
       "datasource": {
         "type": "prometheus",
@@ -2465,9 +3087,9 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 74,
+        "y": 98,
         "w": 8,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -2489,7 +3111,9 @@
           "min": 0,
           "custom": {
             "drawStyle": "bars",
-            "fillOpacity": 60,
+            "lineInterpolation": "linear",
+            "fillOpacity": 85,
+            "gradientMode": "none",
             "lineWidth": 1,
             "showPoints": "never",
             "spanNulls": false,
@@ -2526,7 +3150,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -2541,16 +3165,16 @@
       "timeFrom": "30d"
     },
     {
-      "id": 39,
+      "id": 43,
       "type": "table",
-      "title": "区间累计 (dashboard time range, 各实例)",
+      "title": "Range Totals (dashboard time range, per instance)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
         "x": 0,
-        "y": 82,
+        "y": 108,
         "w": 24,
         "h": 9
       },
@@ -2667,22 +3291,22 @@
       }
     },
     {
-      "id": 40,
+      "id": 44,
       "type": "row",
-      "title": "vllm-router / LMCache / GPU (可选 job)",
+      "title": "vllm-router / LMCache / GPU (optional jobs)",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 91,
+        "y": 118,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 41,
+      "id": 45,
       "type": "timeseries",
-      "title": "LMCache lookup hit ratio (tokens)",
+      "title": "LMCache load throughput (L0↔L1 / L2, GB/s)",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -2690,9 +3314,9 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 92,
+        "y": 119,
         "w": 8,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -2700,28 +3324,41 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum by (instance) (rate(lmcache_mp_lookup_hit_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / sum by (instance) (rate(lmcache_mp_lookup_requested_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}}",
+          "expr": "sum by (instance) (rate(lmcache_mp_l0_l1_load_throughput_GB_per_second_sum{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / sum by (instance) (rate(lmcache_mp_l0_l1_load_throughput_GB_per_second_count{job=\"lmcache\",server=~\"$server\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} L0↔L1 load",
           "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance) (rate(lmcache_mp_l2_load_throughput_GB_per_second_sum{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / sum by (instance) (rate(lmcache_mp_l2_load_throughput_GB_per_second_count{job=\"lmcache\",server=~\"$server\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} L2 NVMe load",
+          "refId": "B",
           "range": true,
           "instant": false
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "GBytess",
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
               "mode": "none"
             }
           },
-          "max": 1
+          "decimals": 2
         },
         "overrides": [
           {
@@ -2751,7 +3388,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -2765,9 +3402,9 @@
       }
     },
     {
-      "id": 42,
+      "id": 46,
       "type": "timeseries",
-      "title": "LMCache L1 usage",
+      "title": "LMCache L1 eviction rate (chunks/s)",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -2775,9 +3412,9 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 92,
+        "y": 119,
         "w": 8,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -2785,8 +3422,8 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "max by (instance) (lmcache_mp_l1_usage_ratio{job=\"lmcache\",server=~\"$server\"})",
-          "legendFormat": "{{instance}} L1 ratio",
+          "expr": "sum by (instance) (rate(lmcache_mp_l1_evicted_chunks_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} evicted",
           "refId": "A",
           "range": true,
           "instant": false
@@ -2794,19 +3431,21 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "short",
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
               "mode": "none"
             }
           },
-          "max": 1
+          "decimals": 2
         },
         "overrides": [
           {
@@ -2836,7 +3475,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -2850,9 +3489,9 @@
       }
     },
     {
-      "id": 43,
+      "id": 47,
       "type": "timeseries",
-      "title": "router healthy pods / GPU prefix hit",
+      "title": "Router healthy pods",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -2860,9 +3499,9 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 92,
+        "y": 119,
         "w": 8,
-        "h": 8
+        "h": 10
       },
       "targets": [
         {
@@ -2875,17 +3514,6 @@
           "refId": "A",
           "range": true,
           "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "max by (instance) (vllm:gpu_prefix_cache_hit_rate{job=\"vllm-router\",server=~\"$server\"})",
-          "legendFormat": "{{instance}} prefix hit",
-          "refId": "B",
-          "range": true,
-          "instant": false
         }
       ],
       "fieldConfig": {
@@ -2894,8 +3522,97 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "total"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 3
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "mode": "none"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 48,
+      "type": "timeseries",
+      "title": "GPU free VRAM",
+      "description": "per-GPU free VRAM (watch for low headroom)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 129,
+        "w": 8,
+        "h": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "nvidia_smi_memory_free_bytes{job=\"gpu\",server=~\"$server\"}",
+          "legendFormat": "{{instance}} {{uuid}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
@@ -2931,7 +3648,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -2945,7 +3662,7 @@
       }
     },
     {
-      "id": 44,
+      "id": 49,
       "type": "timeseries",
       "title": "GPU utilization (nvidia-smi exporter)",
       "description": "",
@@ -2954,10 +3671,10 @@
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
-        "x": 0,
-        "y": 100,
-        "w": 12,
-        "h": 8
+        "x": 8,
+        "y": 129,
+        "w": 8,
+        "h": 10
       },
       "targets": [
         {
@@ -2978,8 +3695,10 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
@@ -3016,7 +3735,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -3030,7 +3749,7 @@
       }
     },
     {
-      "id": 45,
+      "id": 50,
       "type": "timeseries",
       "title": "GPU power",
       "description": "",
@@ -3039,10 +3758,10 @@
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
-        "x": 12,
-        "y": 100,
-        "w": 12,
-        "h": 8
+        "x": 16,
+        "y": 129,
+        "w": 8,
+        "h": 10
       },
       "targets": [
         {
@@ -3063,8 +3782,10 @@
           "min": 0,
           "custom": {
             "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "stacking": {
@@ -3100,7 +3821,7 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "right",
+          "placement": "bottom",
           "calcs": [
             "mean",
             "max",
@@ -3112,6 +3833,35 @@
           "sort": "desc"
         }
       }
+    },
+    {
+      "id": 52,
+      "type": "row",
+      "title": "Accounting & Metric Definitions (click to expand)",
+      "collapsed": true,
+      "gridPos": {
+        "x": 0,
+        "y": 139,
+        "w": 24,
+        "h": 1
+      },
+      "panels": [
+        {
+          "id": 51,
+          "type": "text",
+          "title": "Accounting & Metric Definitions",
+          "gridPos": {
+            "x": 0,
+            "y": 140,
+            "w": 24,
+            "h": 6
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**PD Accounting (no double counting)**: every target carries a `role` label (`prefill` / `decode` / `unified`, inferred from `VLLM_METRICS_TARGETS` or set via `;role=`).\nIn a PD pair, prefill emits 1 token and decode re-accounts the same prompt, so:\n- **Generation tokens & finished requests**: exclude `role=\"prefill\"`.\n- **User prompt tokens & total cache hit rate**: exclude `role=\"decode\"`.\n- **Uncached prompt compute (`local_compute`)**: summed across all roles (2P prefill + 4D short-prompt/tail compute, no overlap).\n- **LMCache L1 / L2 hit rates & token rates**: from `lmcache_mp_lookup_hit_{l1,l2}_tokens_total`.\n\n**DSpark Speculative Decoding (step-weighted, not per-request average)**:\n- **Mean accepted length (tok/step)** = `1 + rate(accepted_tokens) / rate(drafts)` (true step-weighted committed tokens per decode step).\n- **Mean K (verified)** = `rate(verified_tokens) / rate(drafts)` (average adaptive verification depth `K`).\n- **Per-position acceptance (pos 1..5)** = `rate(accepted_per_pos[i]) / rate(verified_per_pos[i])` (normalized by actual verified steps at each position, accurate under adaptive `K`)."
+          }
+        }
+      ]
     }
   ]
 }
