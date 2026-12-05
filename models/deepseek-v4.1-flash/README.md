@@ -143,7 +143,7 @@ on cold prefill, `exact_token_ids=true`).
 
 ## Supported Serving & API Features
 
-- **5× KV Capacity Expansion (Sparse Host KV Offload)**: enabled by default on `compose.pd.yml` (`VLLM_DSV41_HOST_KV_OFFLOAD=1`), expanding 4-GPU active KV capacity from `3.07M` to **`12.26M – 15.92M` tokens** (`~11 GiB` shared Host RAM, zero PCIe transfer for 81% of PD KV); optional Mode B (`VLLM_DSV41_HOST_KV_MODE=b`) scales idle multi-turn session cache to `20M–30M+` tokens. Can also be enabled on 4× 80G Pure TP4 (`2.01M → 8.3M–10.7M`).
+- **5× KV Capacity Expansion (Sparse Host KV Offload)**: enabled by default on `compose.pd.yml` (`VLLM_DSV41_HOST_KV_OFFLOAD=1`), expanding 4-GPU active KV capacity from `3.07M` to **`12.26M – 15.92M` tokens** (`~11 GiB` shared Host RAM, zero PCIe transfer for 81% of PD KV). Can also be enabled on 4× 80G Pure TP4 (`2.01M → 8.3M–10.7M`).
 - **Multimodal Vision**: full image understanding with automatic CPU Vision offload (`0 B` permanent VRAM) on `< 6` GPUs and HBM residency on `>= 6` GPUs.
 - **Checkpoint `1017` Encoding**: reasoning effort `low`/`high`/`max` (`50`/`75`/`100`), tool namespaces (`ns::name`), and preserved reasoning across tool turns.
 - **Top-Level Thinking Switch**: `"thinking": {"type": "enabled" | "disabled"}`.
@@ -157,6 +157,6 @@ Detailed technical documentation of our benchmarks, SM80 kernels, KV expansion,
 and adaptive speculative decoding algorithm lives in `docs/`:
 
 - **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Full per-mode, per-`K` (`k=0..5`) hardware step curves, long-context `54K`/`64K` sweeps, PD anti-jitter & SJF stress tests, and MoE phase-locking analysis.
-- **[`docs/HOST-KV-OFFLOAD.md`](docs/HOST-KV-OFFLOAD.md)** — Sparse Host KV Offload (`5×` KV capacity expansion): 4-source-layer NVFP4 offload (`720 B/tok`) to `1×` shared pinned `/dev/shm`, zero-edit GPU slab (`Resident Active Tail` + 2-Tier Hot-Buffer `4096/1024`), zero-PCIe Host-SHM LMCache (`0013`) + MXFP4 Indexer K `128↔1024` repack, and Mode B (`20M–30M+`).
+- **[`docs/HOST-KV-OFFLOAD.md`](docs/HOST-KV-OFFLOAD.md)** — Sparse Host KV Offload (`5×` KV capacity expansion): 4-source-layer NVFP4 offload (`720 B/tok`) to `1×` shared pinned `/dev/shm`, zero-edit GPU slab (`Resident Active Tail` + 2-Tier Hot-Buffer `4096/1024`), and zero-PCIe Host-SHM LMCache (`0013`) + MXFP4 Indexer K `128↔1024` repack.
 - **[`docs/KERNELS-AND-RUNTIME.md`](docs/KERNELS-AND-RUNTIME.md)** — All 7 SM80 native CUDA/C++ extensions, PCIe/NVLink collectives, CUDA Graph / share-padded Metadata Graphs, optimisation profiles, and EPYC BIOS/PCIe tuning.
 - **[`docs/ADAPTIVE-SPECULATIVE-DECODING.md`](docs/ADAPTIVE-SPECULATIVE-DECODING.md)** — Mathematical formulation of `Policy`, two-level `OnlineCostModel` (NNLS physical MoE surface + empirical-Bayes shrinkage), `CapturedGraphIndex` in-graph clamping, `K=0` dynamic bypass, and batch-level capping.
