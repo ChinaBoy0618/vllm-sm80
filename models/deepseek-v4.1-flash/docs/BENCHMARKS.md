@@ -49,8 +49,8 @@ Host-SHM KV transfer + MXFP4 Indexer K `128↔1024` repack):
   K + SWA → **`12.26M – 15.92M`** dynamic KV tokens; `457–525 MiB` free VRAM
   after 54K multi-concurrency stress).
 - **2P Prefill (`GPUs 4–5` / `6–7`, NUMA 1)**: `TP=2` YOCO Encoder-Only
-  (`layers 0..20`), `tp2_prefill`, `mnbt=8192`, `max_num_seqs=16`, `3.80 GB` KV
-  (`465–479 MiB` free), SJF priority scheduling.
+  (`layers 0..20`), `tp2_prefill`, `mnbt=8192`, `max_num_seqs=16`, `3.00 GB` KV
+  (`2.62M–3.27M` tokens, `~2.2 GiB` free VRAM headroom), SJF priority scheduling.
 
 ### 1.1 Decode Throughput via Router `:8000` (`max_tokens=500`, 180 W)
 

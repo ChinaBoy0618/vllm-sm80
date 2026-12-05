@@ -78,8 +78,8 @@ DeepSeek-V4.1-Flash uses a 20-layer Encoder + 20-layer Decoder YOCO structure
 with only 4 KV source layers (`[2, 8, 14, 20]`). Under
 `VLLM_DSV41_YOCO_PREFILL_ONLY=1`:
 - `2P` prefill loads only layers `0..20` (skipping the 20 decoder MoE layers
-  and `lm_head`), fitting comfortably on `2× 80G` GPUs (`3.80 GB/GPU` KV,
-  `465–479 MiB` free).
+  and `lm_head`), fitting comfortably on `2× 80G` GPUs (`3.00 GB/GPU` KV,
+  `2.62M–3.27M` tokens, `~2.2 GiB` free VRAM headroom).
 - `VLLM_DSV41_PREFILL_ROW_SHARD_ATTN=1` shards replicated attention across
   `TP=2` rows alongside `moe_prefill` split-list (`NI=1152`) and whole-MoE
   (`2mb_moe=0`).

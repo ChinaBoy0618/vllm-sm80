@@ -141,7 +141,7 @@ Each source layer owns one contiguous `gpu_slab` holding:
   active decode requests from the Hot-Buffer.
 
 ### 3.5 Zero-PCIe Host-SHM LMCache Bridge (`patches/lmcache/0013`)
-In `2P+4D` PD disaggregation, `2P` runs pure-GPU KV (`3.80 GB/GPU`) while `4D`
+In `2P+4D` PD disaggregation, `2P` runs pure-GPU KV (`3.00 GB/GPU`) while `4D`
 runs Sparse Host KV Offload (`3.10 GB/GPU`):
 - `patches/lmcache/0013-host-shm-kv-group.patch` adds
   `register_external_shm_storage()` (`CpuShmTensorWrapper`) so `lmcache-server`
