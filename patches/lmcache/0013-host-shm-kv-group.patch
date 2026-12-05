@@ -166,7 +166,62 @@ Supports DeepSeek-V4.1 Host KV Offload with LMCache MP server:
          layout_hints = vllm_layout_hints(self._vllm_config)
 --- a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
 +++ b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
-@@ -510,8 +510,17 @@
+@@ -471,6 +471,54 @@
+     )
+ 
+ 
++_CANON_MXFP4_INDEXER_TPB = 128
++
++
++def _repack_mxfp4_indexer_k(
++    buf_u8: torch.Tensor,
++    kg_info: Any,
++    lmcache_chunk_size: int,
++    *,
++    to_large_block: bool,
++) -> torch.Tensor | None:
++    """Repack DeepSeek-V4.1 MXFP4 Indexer K (`68 B/state`, page-split SoA:
++    `[slots, 64]` FP4 payloads followed by `[slots, 4]` UE8M0 scales) between
++    the canonical 128-token block granularity (used by pure-GPU 2P & L2 disk)
++    and larger Host-KV-Offload page sizes (e.g. 1024-token blocks on 4D).
++
++    Returns a repacked flat uint8 tensor on the same device, or ``None`` if
++    no repacking is required for this kernel group.
++    """
++    sd = kg_info.shape_desc
++    tpb = int(kg_info.tokens_per_block)
++    if (
++        sd.hs != 68
++        or kg_info.dtype != torch.uint8
++        or tpb <= _CANON_MXFP4_INDEXER_TPB
++        or tpb % _CANON_MXFP4_INDEXER_TPB != 0
++    ):
++        return None
++    n_sub = tpb // _CANON_MXFP4_INDEXER_TPB
++    slots_per_blk = int(sd.bs)
++    if slots_per_blk % n_sub != 0 or lmcache_chunk_size % tpb != 0:
++        return None
++    sub_slots = slots_per_blk // n_sub
++    n_pages = int(sd.nl) * (lmcache_chunk_size // tpb)
++    if n_pages * slots_per_blk * 68 != buf_u8.numel():
++        return None
++    if to_large_block:
++        # Canonical [n_pages, n_sub, sub_slots*68] -> large page [n_pages, slots_per_blk*68]
++        v = buf_u8.view(n_pages, n_sub, sub_slots * 68)
++        payloads = v[:, :, : sub_slots * 64].reshape(n_pages, -1)
++        scales = v[:, :, sub_slots * 64 :].reshape(n_pages, -1)
++        return torch.cat([payloads, scales], dim=-1).reshape(-1)
++    # Large page [n_pages, slots_per_blk*68] -> canonical [n_pages, n_sub, sub_slots*68]
++    v = buf_u8.view(n_pages, slots_per_blk * 68)
++    payloads = v[:, : slots_per_blk * 64].reshape(n_pages, n_sub, sub_slots * 64)
++    scales = v[:, slots_per_blk * 64 :].reshape(n_pages, n_sub, sub_slots * 4)
++    return torch.cat([payloads, scales], dim=-1).reshape(-1)
++
++
+ def transfer_kv_per_object_group(
+     cache_context: BaseCacheContext,
+     block_ids_gpu: list[torch.Tensor],
+@@ -510,8 +558,17 @@
          This function expects the caller to stage the block ids (list[list[int]])
          into GPU tensors and pass them in as `block_ids_gpu`.
      """
@@ -186,7 +241,7 @@ Supports DeepSeek-V4.1 Host KV Offload with LMCache MP server:
      ):
          _run_object_group_transfer_plan(
              cache_context,
-@@ -531,6 +540,11 @@
+@@ -531,6 +588,11 @@
      kernel_group_ids = object_group.kernel_group_indices
      is_h2d = direction == lmcache_native.TransferDirection.H2D
  
@@ -198,7 +253,7 @@ Supports DeepSeek-V4.1 Host KV Offload with LMCache MP server:
      attn_desc = kv_groups_manager.get_attn_desc()
      num_objects_to_skip = 0
      if not attn_desc.is_full_attention(object_group_id) and is_h2d:
-@@ -568,13 +582,29 @@
+@@ -568,13 +630,35 @@
  
          # For H2D, copy from CPU to GPU tmp buffers before the kernel launch
          if is_h2d:
@@ -216,6 +271,7 @@ Supports DeepSeek-V4.1 Host KV Offload with LMCache MP server:
 +                    kg_off, kg_sz = cache_context.get_kernel_group_object_slice(
 +                        object_group_id, kg_id
 +                    )
++                    kg_info = kv_groups_manager.kernel_groups[kg_id]
 +                    for chunk_idx, memory_obj in enumerate(memory_object_batch):
 +                        src_u8 = memory_obj.raw_tensor.view(torch.uint8)[
 +                            kg_off : kg_off + kg_sz
@@ -224,6 +280,11 @@ Supports DeepSeek-V4.1 Host KV Offload with LMCache MP server:
 +                            chunk_idx, kg_id
 +                        ).view(torch.uint8).reshape(-1)
 +                        dst_u8.copy_(src_u8, non_blocking=True)
++                        repacked = _repack_mxfp4_indexer_k(
++                            dst_u8, kg_info, lmcache_chunk_size, to_large_block=True
++                        )
++                        if repacked is not None:
++                            dst_u8.copy_(repacked)
 +            else:
 +                for chunk_idx, memory_obj in enumerate(memory_object_batch):
 +                    lmcache_memcpy_async_h2d(
@@ -235,7 +296,7 @@ Supports DeepSeek-V4.1 Host KV Offload with LMCache MP server:
  
          # Do paged KV copy
          for kernel_group_id in kernel_group_ids:
-@@ -607,6 +637,43 @@
+@@ -607,6 +691,43 @@
                  orig_skip_blocks,
              )
  
@@ -279,7 +340,7 @@ Supports DeepSeek-V4.1 Host KV Offload with LMCache MP server:
              # Launch kernel
              group_kv_pointers = cache_context.get_kernel_group_kv_pointers(
                  kernel_group_id
-@@ -634,13 +701,29 @@
+@@ -634,13 +755,36 @@
  
          # For D2H, copy from GPU tmp buffers to CPU after the kernel launch
          if not is_h2d:
@@ -297,14 +358,21 @@ Supports DeepSeek-V4.1 Host KV Offload with LMCache MP server:
 +                    kg_off, kg_sz = cache_context.get_kernel_group_object_slice(
 +                        object_group_id, kg_id
 +                    )
++                    kg_info = kv_groups_manager.kernel_groups[kg_id]
 +                    for chunk_idx, memory_obj in enumerate(memory_object_batch):
 +                        src_u8 = cache_context.get_temp_kernel_group_buffer(
 +                            chunk_idx, kg_id
 +                        ).view(torch.uint8).reshape(-1)
++                        repacked = _repack_mxfp4_indexer_k(
++                            src_u8, kg_info, lmcache_chunk_size, to_large_block=False
++                        )
 +                        dst_u8 = memory_obj.raw_tensor.view(torch.uint8)[
 +                            kg_off : kg_off + kg_sz
 +                        ]
-+                        dst_u8.copy_(src_u8, non_blocking=True)
++                        dst_u8.copy_(
++                            repacked if repacked is not None else src_u8,
++                            non_blocking=True,
++                        )
 +            else:
 +                for chunk_idx, memory_obj in enumerate(memory_object_batch):
 +                    lmcache_memcpy_async_d2h(

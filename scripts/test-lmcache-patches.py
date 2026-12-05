@@ -236,6 +236,73 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(_detect_device_type([w, _CudaStub()]), "cuda")
         self.assertTrue(hasattr(LMCacheMPConnector, "_inject_dsv41_host_kv_caches"))
 
+    def test_mxfp4_indexer_k_repack_128_1024(self):
+        # 0013: MXFP4 Indexer K (68 B/slot) is page-split SoA ([bs, 64] payload
+        # + [bs, 4] UE8M0 scales). Repacking between canonical 128-tok blocks
+        # (2P/L2) and 1024-tok Host-KV-Offload blocks (4D) must be bit-exact
+        # and invertible for both cr=2 (bs=512, nl=3) and cr=1 (bs=1024, nl=1).
+        from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+            _repack_mxfp4_indexer_k,
+        )
+
+        for nl, bs_1024 in ((3, 512), (1, 1024)):
+            sub_slots = bs_1024 // 8
+            # Build canonical 128-tok sub-blocks [nl, 8, sub_slots*68]
+            payloads = torch.arange(
+                nl * 8 * sub_slots * 64, dtype=torch.int64
+            ).remainder(251).to(torch.uint8).view(nl, 8, sub_slots * 64)
+            scales = (
+                torch.arange(nl * 8 * sub_slots * 4, dtype=torch.int64)
+                .add(100)
+                .remainder(251)
+                .to(torch.uint8)
+                .view(nl, 8, sub_slots * 4)
+            )
+            canon = torch.cat([payloads, scales], dim=-1).reshape(-1)
+            expected_large = torch.cat(
+                [payloads.reshape(nl, -1), scales.reshape(nl, -1)], dim=-1
+            ).reshape(-1)
+
+            kg_info = SimpleNamespace(
+                shape_desc=SimpleNamespace(nl=nl, bs=bs_1024, hs=68),
+                dtype=torch.uint8,
+                tokens_per_block=1024,
+            )
+            large = _repack_mxfp4_indexer_k(
+                canon, kg_info, 1024, to_large_block=True
+            )
+            self.assertIsNotNone(large)
+            self.assertTrue(torch.equal(large, expected_large))
+
+            back = _repack_mxfp4_indexer_k(
+                large, kg_info, 1024, to_large_block=False
+            )
+            self.assertIsNotNone(back)
+            self.assertTrue(torch.equal(back, canon))
+
+            # No-op for canonical tpb=128 or non-Indexer-K (hs=288)
+            kg_128 = SimpleNamespace(
+                shape_desc=SimpleNamespace(nl=nl, bs=sub_slots, hs=68),
+                dtype=torch.uint8,
+                tokens_per_block=128,
+            )
+            self.assertIsNone(
+                _repack_mxfp4_indexer_k(canon, kg_128, 1024, to_large_block=True)
+            )
+            kg_cmp = SimpleNamespace(
+                shape_desc=SimpleNamespace(nl=nl, bs=bs_1024, hs=288),
+                dtype=torch.uint8,
+                tokens_per_block=1024,
+            )
+            self.assertIsNone(
+                _repack_mxfp4_indexer_k(
+                    torch.zeros(nl * bs_1024 * 288, dtype=torch.uint8),
+                    kg_cmp,
+                    1024,
+                    to_large_block=True,
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
