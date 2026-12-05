@@ -119,7 +119,7 @@ on cold prefill, `exact_token_ids=true`).
 | **16** | **1,319.3 / 1,460.6** | **2,604.4 / 2,858.0** | **3,202.8 / 3,572.1** |
 | **32** | **1,740.8 / 1,979.7** | **3,317.9 / 3,624.4** | **3,918.5 / 4,310.0** |
 
-#### 2b. Unified 4× 80G TP4 + Mode A Host KV Offload (`~10M` Active KV, `180 W`)
+#### 2b. Unified 4× 80G TP4 + Sparse Host KV Offload (`~10M` Active KV, `180 W`)
 
 - **Cold Prefill (180 W)**: `64K c=1` **`9,350 tok/s`** · `64K c=16` **`9,603 tok/s`** · `128K c=1` **`9,261 tok/s`** · `1M c=1` **`7,020 tok/s`** (Needle PASS, `0` OOM)
 

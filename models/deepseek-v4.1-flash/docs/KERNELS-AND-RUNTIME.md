@@ -71,7 +71,7 @@ with zero manual code edits:
 
 ---
 
-## 3. Memory, YOCO Prefill & Mode A Host KV Offload
+## 3. Memory, YOCO Prefill & Sparse Host KV Offload
 
 ### 3.1 YOCO Encoder-Only `2P` Prefill (`compose.pd.yml`, `compose.pd-2p6d.yml`)
 DeepSeek-V4.1-Flash uses a 20-layer Encoder + 20-layer Decoder YOCO structure
@@ -84,15 +84,15 @@ with only 4 KV source layers (`[2, 8, 14, 20]`). Under
   `TP=2` rows alongside `moe_prefill` split-list (`NI=1152`) and whole-MoE
   (`2mb_moe=0`).
 
-### 3.2 Mode A/B Sparse Host KV Offload (`5×` KV Expansion)
+### 3.2 Sparse Host KV Offload (`5×` KV Expansion)
 Offloads the 4 NVFP4 compressed KV source layers (`720 B/tok`, 80.9% of
 context-scaling KV) to a single shared pinned `/dev/shm` pool (`SharedHostKVPool`)
 while keeping Indexer K (`176 B/tok`, `1024`-tok blocks), SWA-128, and a
 unified zero-edit GPU slab (`Resident Active Tail` + default 2-Tier Hot-Buffer
 `4096/1024` sharing `144 MiB`) on GPU — expanding 4D KV capacity from `3.07M`
-to **`12.26M – 15.92M`** active tokens (and optional Mode B to `20M–30M+` idle
-sessions), with zero-PCIe Host-SHM PD transfer (`patches/lmcache/0013`) and
-zero edits to `SparseMlaPartial`/`SparseMlaMerge`.
+to **`12.26M – 15.92M`** active tokens (and unified 4×80G TP4 from `2.01M` to
+`~10M`), with zero-PCIe Host-SHM PD transfer (`patches/lmcache/0013`) and zero
+edits to `SparseMlaPartial`/`SparseMlaMerge`.
 
 See the dedicated deep dive in [`HOST-KV-OFFLOAD.md`](HOST-KV-OFFLOAD.md).
 
@@ -151,7 +151,7 @@ variables always take precedence.
 |---|---|---|
 | `auto` (default) | Any SM80 / any model | Inspects `config.json` + `-tp`/`-pp`/`-dp`/`--enable-expert-parallel`. Non-DeepSeek models remain untouched upstream vLLM. Auto-selects `tp4_fused`, `tep4_fused`, `tp2_prefill`, `default`/`verification` (`PP>1`), or `tp_auto`. Sets `VLLM_DSV41_OFFLOAD_VISION_EMBED=1` iff sharding GPUs `< 6`. |
 | `tp4_fused` | 4× 80G Pure TP4 (`compose.yml`) | `EP=1, NI=576`: 3-regime push-Lamport finalize, `dynks` W13, Engram Local Partial-Dot (`M>=160`), `fused_gate_topk_align` (`local_e<=384`), `moe_prefill` split-list (`NI=576`), `OnlineCostModel` (`COST_MS_TP4`) + `CapturedGraphIndex` + `K=0`. |
-| `tp4_decode` | 4× 80G PD Decode (`compose.pd.yml`) | Inherits `tp4_fused` decode/DSpark fusions; disables prefill-only DMA/overlap/MXFP8-cuBLAS slabs; sets `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`. Pairs with Mode A Host KV Offload, `FULL_DECODE_ONLY M<=64`, and share-padded Metadata Graphs. |
+| `tp4_decode` | 4× 80G PD Decode (`compose.pd.yml`) | Inherits `tp4_fused` decode/DSpark fusions; disables prefill-only DMA/overlap/MXFP8-cuBLAS slabs; sets `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`. Pairs with Sparse Host KV Offload, `FULL_DECODE_ONLY M<=64`, and share-padded Metadata Graphs. |
 | `tp2_prefill` | 2× 80G PD YOCO Prefill (`compose.pd.yml`, `compose.pd-2p6d.yml`) | `VLLM_DSV41_YOCO_PREFILL_ONLY=1` (layers `0..20`), `VLLM_DSV41_PREFILL_ROW_SHARD_ATTN=1`, `2mb_moe=0`, `moe_prefill` (`NI=1152`), `mnbt=8192`. |
 | `tp2_dp3_ep6` | 6× 80G `TP2×DP3×EP6` (`compose.dp3-ep6.yml`, `compose.pd-2p6d.yml`) | `NI=2304`, `64` experts/GPU, local PIX `TP=2 EP=1` DSpark, HBM-resident Vision + `embed_tokens`, `COST_MS_DP3_EP6` + `K=0`, unidirectional Ring DMA + INT8 EP compression. |
 | `default` / `verification` | 6× CMP 170HX PP6 | Base 1×-HBM MXFP8/MXFP4 kernels; `verification` enables sub-width FULL CUDA graphs, metadata replay, and `VLLM_PP_DECODE_COHORT_BALANCE`. |

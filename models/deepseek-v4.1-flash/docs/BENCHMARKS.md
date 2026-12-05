@@ -43,7 +43,7 @@ Host-SHM KV transfer + MXFP4 Indexer K `128↔1024` repack):
 - **4D Decode (`GPUs 0–3`, NUMA 0 `PIX` x16)**: `TP=4`, `tp4_decode`, `mnbt=1024`,
   `max_num_seqs=64`, `FULL_DECODE_ONLY (max=64)` (`43/43` FULL graphs =
   `0.82–0.83 GiB`, `0` piecewise, share-padded Metadata Graphs = `0` eager
-  warnings), `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`, Mode A Host KV Offload +
+  warnings), `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`, Sparse Host KV Offload +
   default 2-Tier Hot-Buffer (`4096` slots/req for `c<=32`, `1024` for
   `c=33..64`), `3.10 GB` KV (`0.29 GiB` offload static + `2.60 GiB` GPU Indexer
   K + SWA → **`12.26M – 15.92M`** dynamic KV tokens; `457–525 MiB` free VRAM
@@ -120,7 +120,7 @@ tokens = `1.92× 1M`), `mnbt=3072`, `tp4_fused`, `0` OOM across 1M prefill and
 | **512K** | **10,324.8** | **11,555.2** | +11.9% |
 | **1M** | **8,898.4** | **9,842.6** | +10.6% |
 
-*(Note: On 4× 80G with Mode A Host KV Offload enabled on unified TP4 at 180 W,
+*(Note: On 4× 80G with Sparse Host KV Offload enabled on unified TP4 at 180 W,
 cold prefill measured `9,350 tok/s` at 64K `c=1`, `9,603 tok/s` at 64K `c=16`,
 `9,261 tok/s` at 128K `c=1`, and `7,020 tok/s` at 1M `c=1` with Needle PASS.)*
 
@@ -156,7 +156,7 @@ cold prefill measured `9,350 tok/s` at 64K `c=1`, `9,603 tok/s` at 64K `c=16`,
 | **8** | **866.9** (`15.00 ms`) | — |
 | **32** | **1,217.9** | **2,314.7** |
 
-### 2.4 Unified 4× 80G TP4 + Mode A Host KV Offload (`~10M` Active KV, 180 W)
+### 2.4 Unified 4× 80G TP4 + Sparse Host KV Offload (`~10M` Active KV, 180 W)
 
 Measured on unified 4× 80G TP4 with `VLLM_DSV41_HOST_KV_OFFLOAD=1` (`180 W`,
 decoupled diverse routing, `0` OOM, `0` policy failures):

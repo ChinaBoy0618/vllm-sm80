@@ -2,16 +2,17 @@
 
 This document describes the V4.1-native 4-source-layer **Host-RAM Sparse KV
 Offload** subsystem that expands 4× 80G GPU KV capacity by **4.1×–5.3×**
-(`2.01M → 8.3M–10.7M` on 4-GPU `2.20 GB`, and **`3.07M → 12.26M–15.92M`** on
-`2P+4D` 4D `3.10 GB`, with optional Mode B scaling to **`20M–30M+`** sessions)
-while staying 100% compatible with `FULL_DECODE_ONLY` CUDA Graphs, unmodified
-`SparseMlaPartial` / `SparseMlaMerge` CuTe DSL kernels, and `2P+4D` LMCache PD
-disaggregation.
+(`2.01M → 8.3M–10.7M` on unified 4×80G TP4 `2.20 GB`, and
+**`3.07M → 12.26M–15.92M`** on `2P+4D` 4D `3.10 GB`) while staying 100%
+compatible with `FULL_DECODE_ONLY` CUDA Graphs, unmodified `SparseMlaPartial` /
+`SparseMlaMerge` CuTe DSL kernels, and `2P+4D` LMCache PD disaggregation
+(LMCache L1 RAM + NVMe L2 handles cold/idle multi-turn sessions beyond active
+GPU-indexed capacity).
 
 Implementation files:
 - `vllm` branch:
   - `vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py`
-  - `vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_connector.py`
+  - `vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/quantize.py` (`store_compressed_records_offload`)
   - `vllm/models/deepseek_v41/compressor.py` (static `CompressorStateCache`)
   - `vllm/v1/core/kv_cache_utils.py` (dynamic KV range reporting)
 - `main` branch:
@@ -27,7 +28,7 @@ DeepSeek-V4.1-Flash uses a 20+20 YOCO architecture where global attention KV is
 materialized on **only 4 source layers (`[2, 8, 14, 20]`)**, and every global
 attention layer attends sparsely to only `index_topk = 512` compressed records:
 
-| KV Component | Layers | Compression / Format | Per-Token Footprint | Share of Context-Scaling KV | Residency in Mode A |
+| KV Component | Layers | Compression / Format | Per-Token Footprint | Share of Context-Scaling KV | Residency |
 |---|---|---|---:|---:|---|
 | **Compressed Global KV** | `L2, L8, L14` (`cr=2`) + `L20` (`cr=1`) | `288 B` NVFP4 record (`144 B/tok × 3 + 288 B/tok × 1`) | **`720 B/tok`** | **80.9%** | **1× Shared Pinned `/dev/shm` (Host RAM)** |
 | **Sparse Indexer K** | `L2, L8, L14, L20` | `68 B` MXFP4 record | **`176 B/tok`** | **19.1%** | **GPU HBM** (100% GPU-speed Top-512 indexing) |
@@ -47,7 +48,6 @@ and SWA on GPU.
 flowchart TB
     subgraph Host["Host RAM — 1× Shared Pinned /dev/shm mmap (Shared Across All 4 TP Ranks)"]
         HCmp["4 Source Layers Compressed KV (720 B/tok)<br/>L2/L8/L14: cr=2 (18,432 B / 128-tok) · L20: cr=1 (36,864 B / 128-tok)"]
-        HIdx["[Mode B Optional] 4 Source Layers Indexer K Backup (176 B/tok)<br/>Supports 20M–30M+ idle multi-turn sessions"]
     end
 
     subgraph GPU["Per-GPU HBM (e.g. 3.10 GB KV Budget on 4D)"]
@@ -74,7 +74,6 @@ flowchart TB
     Slab -->|Unmodified base ptr + stride| MLA["SparseMlaPartial / SparseMlaMerge (Zero Kernel Edits)"]
     HCmp <--> LMC_S
     IdxPool <--> LMC_S
-    HIdx -.->|Mode B wakeup: 19% Indexer K restore| IdxPool
 ```
 
 ---
@@ -143,7 +142,7 @@ Each source layer owns one contiguous `gpu_slab` holding:
 
 ### 3.5 Zero-PCIe Host-SHM LMCache Bridge (`patches/lmcache/0013`)
 In `2P+4D` PD disaggregation, `2P` runs pure-GPU KV (`3.80 GB/GPU`) while `4D`
-runs Mode A Host KV Offload (`3.10 GB/GPU`):
+runs Sparse Host KV Offload (`3.10 GB/GPU`):
 - `patches/lmcache/0013-host-shm-kv-group.patch` adds
   `register_external_shm_storage()` (`CpuShmTensorWrapper`) so `lmcache-server`
   mmaps `4D`'s `SharedHostKVPool` directly with zero copy and no ownership
@@ -159,17 +158,6 @@ runs Mode A Host KV Offload (`3.10 GB/GPU`):
   with `4D` (never `podman rm -f` `4D` repeatedly without restarting
   `lmcache-server`) so deleted SHM segments are released immediately.
 
-### 3.6 Optional Mode B (`VLLM_DSV41_HOST_KV_MODE=b`)
-Mode B reserves 4 Indexer K backup regions (`176 B/tok`) inside the same
-`SharedHostKVPool` and decouples `gpu_indexer_block_table` from
-`host_cmp_block_table` (`host_kv_connector.py`):
-- When an idle session's GPU Indexer K blocks are evicted, both its compressed
-  KV and Indexer K backup remain in Host RAM (supporting **`20M–30M+`** idle
-  multi-turn tokens in `~24–26 GiB` shared RAM).
-- On session wakeup, only the `19%` Indexer K is restored to GPU (`128K`
-  context = `21.8 MB` → `~1.2 ms`), while the `81%` compressed KV stays in
-  place in Host RAM.
-
 ---
 
 ## 4. Capacity, VRAM & Throughput Impact
@@ -178,10 +166,10 @@ Mode B reserves 4 Indexer K backup regions (`176 B/tok`) inside the same
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Pure TP4 (`compose.yml`, GPU-only KV) | `2.20 GB` | `0 GiB` | `2.01M` (`1.92× 1M`) | `250.2 tok/s` | `1,740.8 tok/s` | — | — |
 | Old `2P+4D` 4D (GPU-only KV) | `3.00 GB` | `0 GiB` | `3.07M` (`2.93× 1M`) | `250.9 tok/s` | — | — | `~1.2 GiB` |
-| **Current `2P+4D` 4D (Mode A + 2-Tier Hot-Buffer)** | **`3.10 GB`** | **`0.29 GiB`** | **`12.26M – 15.92M`** (**`11.69× – 15.19× 1M`**) | **`258.9 tok/s`** | **`1,805.9 tok/s`** | **`2,425.3 tok/s`** | **`457 – 525 MiB`** |
+| **Current `2P+4D` 4D (Host KV Offload + 2-Tier Hot-Buffer)** | **`3.10 GB`** | **`0.29 GiB`** | **`12.26M – 15.92M`** (**`11.69× – 15.19× 1M`**) | **`258.9 tok/s`** | **`1,805.9 tok/s`** | **`2,425.3 tok/s`** | **`457 – 525 MiB`** |
 
 Under live multi-agent traffic (`Running = 16–18 @ ~55K` avg context), `2P+4D`
-with Mode A Host KV Offload sustains **`982 – 1,043 tok/s`** (`58–62 tok/s/req`,
+with Sparse Host KV Offload sustains **`982 – 1,043 tok/s`** (`58–62 tok/s/req`,
 `437–505 MiB` free VRAM, `0` OOM, `0` eager metadata warnings).
 
 ---
@@ -190,11 +178,10 @@ with Mode A Host KV Offload sustains **`982 – 1,043 tok/s`** (`58–62 tok/s/r
 
 | Variable | Default / `compose.pd.yml` 4D | Purpose |
 |---|---|---|
-| `VLLM_DSV41_HOST_KV_OFFLOAD` | `0` (`1` on 4D) | Master switch enabling Mode A/B Host KV Offload |
-| `VLLM_DSV41_HOST_KV_MODE` | `a` | `a` = compressed KV in Host RAM, Indexer K on GPU; `b` = also back up idle Indexer K in Host RAM |
+| `VLLM_DSV41_HOST_KV_OFFLOAD` | `0` (`1` on 4D) | Master switch enabling Sparse Host KV Offload |
 | `VLLM_DSV41_OFFLOAD_INDEXER_BLOCK_SIZE` | `1024` | GPU Indexer K block size (matches `LMCACHE_CHUNK_SIZE=1024`) |
 | `VLLM_DSV41_HOT_HI_TIER_MAX_REQS` | `32` | Max concurrency for Tier-A high-capacity Hot-Buffer |
 | `VLLM_DSV41_HOT_HI_SLOTS` | `4096` | Tier-A Hot-Buffer slots/req (`c <= 32`) |
 | `VLLM_DSV41_HOT_SLOTS_CR2` / `CR1` | auto (`1024` if `max_seqs>32`, else `4096`) | Optional override for Tier-B / single-tier Hot-Buffer slots/req |
 | `VLLM_DSV41_DECODE_P2P` | `0` | Optional `1/4 H2D` + bit-exact Flag P2P AllGather for large miss batches (`>= VLLM_DSV41_H2D_P2P_THRESHOLD`, default `2048`) |
-| `VLLM_DSV41_HOST_KV_GB` | `0` (`a`: auto-sized to GPU Indexer blocks; `b`: `24.0`) | Shared Host RAM pool cap in GiB |
+| `VLLM_DSV41_HOST_KV_GB` | `0` (auto-sized to GPU Indexer blocks) | Optional shared Host RAM pool cap in GiB |
