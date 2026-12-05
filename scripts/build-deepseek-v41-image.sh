@@ -87,7 +87,6 @@ validate_vllm_tree() {
     "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py" \
     "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/attention.py" \
     "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/columns.py" \
-    "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_connector.py" \
     "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py" \
     "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer_metadata.py" \
     "$src/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/markov_symm.py" \
