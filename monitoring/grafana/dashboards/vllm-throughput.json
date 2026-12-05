@@ -1541,8 +1541,8 @@
     {
       "id": 23,
       "type": "timeseries",
-      "title": "DSpark mean accepted length & mean K (step-weighted)",
-      "description": "step-weighted: mean accepted len = 1 + accepted/drafts; mean K = verified_tokens/drafts",
+      "title": "DSpark mean accepted length vs 1+K ceiling (step-weighted)",
+      "description": "step-weighted: accepted len = 1 + accepted/drafts (green) is always <= verified ceiling = 1 + verified/drafts (yellow); the gap is rejected draft tokens/step",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1570,8 +1570,8 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_drafts_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}} mean K (verified)",
+          "expr": "1 + sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval])) / sum by (instance) (rate(vllm:spec_decode_num_drafts_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} mean max len (1+K)",
           "refId": "B",
           "range": true,
           "instant": false

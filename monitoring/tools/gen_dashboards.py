@@ -306,13 +306,13 @@ def throughput():
     ]
     y += 10
     p += [
-        ts("DSpark mean accepted length & mean K (step-weighted)", [
+        ts("DSpark mean accepted length vs 1+K ceiling (step-weighted)", [
             (f"1 + sum by (instance) (rate(vllm:spec_decode_num_accepted_tokens_total{{{F}}}[{RI}])) / sum by (instance) (rate(vllm:spec_decode_num_drafts_total{{{F}}}[{RI}]))",
              "{{instance}} mean accepted len (tok/step)", "A"),
-            (f"sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_total{{{F}}}[{RI}])) / sum by (instance) (rate(vllm:spec_decode_num_drafts_total{{{F}}}[{RI}]))",
-             "{{instance}} mean K (verified)", "B")],
+            (f"1 + sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_total{{{F}}}[{RI}])) / sum by (instance) (rate(vllm:spec_decode_num_drafts_total{{{F}}}[{RI}]))",
+             "{{instance}} mean max len (1+K)", "B")],
            0, y, w=12, unit="none", decimals=2,
-           desc="step-weighted: mean accepted len = 1 + accepted/drafts; mean K = verified_tokens/drafts"),
+           desc="step-weighted: accepted len = 1 + accepted/drafts (green) is always <= verified ceiling = 1 + verified/drafts (yellow); the gap is rejected draft tokens/step"),
         ts("DSpark acceptance rate by draft position (pos 1..5)", [
             (f'sum by (instance) (rate(vllm:spec_decode_num_accepted_tokens_per_pos_total{{{F},position="{pos}"}}[{RI}])) / sum by (instance) (rate(vllm:spec_decode_num_verified_tokens_per_pos_total{{{F},position="{pos}"}}[{RI}]))',
              f"{{{{instance}}}} pos {pos + 1}", "ABCDE"[pos])
