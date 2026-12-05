@@ -284,8 +284,3 @@ KVConnectorFactory.register_connector(
     "vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector",
     "HF3FSKVConnector",
 )
-KVConnectorFactory.register_connector(
-    "DSV41HostKVConnector",
-    "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.host_kv_connector",
-    "DSV41HostKVConnector",
-)

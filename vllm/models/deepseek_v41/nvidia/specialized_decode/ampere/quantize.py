@@ -409,7 +409,6 @@ class CompressedRecordOffload:
         gpu_slab: Int64,
         resident_bt: Int64,
         host_cache: Int64,
-        host_bt: cute.Pointer,
         cos_sin: cute.Pointer,
         tokens: Int32,
         num_tail_tokens: Int32,
@@ -417,10 +416,8 @@ class CompressedRecordOffload:
         block_size: Int32,
         slab_block_bytes: Int64,
         resident_bt_stride: Int64,
-        host_bt_stride: Int64,
         max_pages: Int32,
         compress_ratio: Int32,
-        use_host_bt: Int32,
         rank: Int32,
         world: Int32,
         stream: cuda.CUstream,
@@ -434,7 +431,6 @@ class CompressedRecordOffload:
             gpu_slab,
             resident_bt,
             host_cache,
-            host_bt,
             cos_sin,
             tokens,
             num_tail_tokens,
@@ -442,10 +438,8 @@ class CompressedRecordOffload:
             block_size,
             slab_block_bytes,
             resident_bt_stride,
-            host_bt_stride,
             max_pages,
             compress_ratio,
-            use_host_bt,
             rank,
             world,
         ).launch(
@@ -465,7 +459,6 @@ class CompressedRecordOffload:
         gpu_slab: Int64,
         resident_bt: Int64,
         host_cache: Int64,
-        host_bt: cute.Pointer,
         cos_sin: cute.Pointer,
         tokens: Int32,
         num_tail_tokens: Int32,
@@ -473,10 +466,8 @@ class CompressedRecordOffload:
         block_size: Int32,
         slab_block_bytes: Int64,
         resident_bt_stride: Int64,
-        host_bt_stride: Int64,
         max_pages: Int32,
         compress_ratio: Int32,
-        use_host_bt: Int32,
         rank: Int32,
         world: Int32,
     ):
@@ -566,22 +557,9 @@ class CompressedRecordOffload:
                             )
 
             # 2) Symmetric 1/4 D2H write-through to pinned shared Host RAM.
-            #    Mode A (use_host_bt == 0): host_block_id == gpu_block_id -> slot.
-            #    Mode B (use_host_bt != 0): lookup decoupled host_bt[req, logical_page].
             host_blk = Int32(slot // block_size)
-            host_slot = slot
-            if use_host_bt != Int32(0):
-                host_blk = Int32(-1)
-                if req >= 0 and logical_page >= 0 and logical_page < max_pages:
-                    host_blk = Int32(
-                        cute.make_tensor(
-                            host_bt + Int64(req) * host_bt_stride,
-                            cute.make_layout(logical_page + 1),
-                        )[logical_page]
-                    )
-                    host_slot = Int64(host_blk) * Int64(block_size) + rem
             if host_blk > Int32(0) and (host_blk % world) == rank:
-                host_rec = host_cache + host_slot * NVFP4_RECORD
+                host_rec = host_cache + slot * NVFP4_RECORD
                 store_u32(host_rec + dim // 2, word0)
                 store_u32(host_rec + dim // 2 + 4, word1)
                 store_u8(host_rec + KV_DIM // 2 + lane, scale_code)
@@ -761,7 +739,6 @@ def _record_offload_kernel(device_index: int, slot_dtype: torch.dtype):
             Int64(0),
             Int64(0),
             Int64(0),
-            _fake(Int32, 4),
             _fake(Float32, 4),
             Int32(1),
             Int32(1),
@@ -769,10 +746,8 @@ def _record_offload_kernel(device_index: int, slot_dtype: torch.dtype):
             Int32(1),
             Int64(1),
             Int64(1),
-            Int64(1),
             Int32(1),
             Int32(1),
-            Int32(0),
             Int32(0),
             Int32(1),
             make_fake_stream(),
@@ -793,19 +768,14 @@ def store_compressed_records_offload(
     rank: int,
     world: int,
     num_tail_tokens: int | None = None,
-    host_bt: torch.Tensor | None = None,
 ) -> None:
     """Fused 1-kernel NVFP4 quantization directly into GPU Resident Active Tail
     (decode tokens only, all ranks) + 1/4 pinned shared Host RAM
-    (`host_blk % world == rank`). Supports both Mode A (`host_bt=None`) and
-    decoupled Mode B (`host_bt` static GPU block table, FULL CG safe)."""
+    (`host_blk % world == rank`, FULL CG safe)."""
     tokens = slot_mapping.numel()
     if tokens == 0:
         return
     tail_tokens = tokens if num_tail_tokens is None else int(num_tail_tokens)
-    use_hbt = 1 if host_bt is not None else 0
-    hbt_tensor = host_bt if host_bt is not None else req_state_idx
-    hbt_stride = int(host_bt.stride(0)) if host_bt is not None else 0
     assert latent.dtype == torch.bfloat16 and latent.is_contiguous()
     assert latent.shape[1] == KV_DIM and latent.shape[0] >= tokens
     assert positions.dtype == torch.int64 and positions.is_contiguous()
@@ -824,7 +794,6 @@ def store_compressed_records_offload(
         Int64(gpu_slab.data_ptr()),
         Int64(resident_bt.data_ptr()),
         Int64(host_cache.data_ptr()),
-        _pointer(Int32, hbt_tensor, 4),
         _pointer(Float32, cos_sin_cache, 4),
         Int32(tokens),
         Int32(tail_tokens),
@@ -832,10 +801,8 @@ def store_compressed_records_offload(
         Int32(block_size),
         Int64(slab_block_bytes),
         Int64(resident_bt.stride(0)),
-        Int64(hbt_stride),
         Int32(resident_bt.shape[1]),
         Int32(compress_ratio),
-        Int32(use_hbt),
         Int32(rank),
         Int32(world),
         current_cu_stream(),

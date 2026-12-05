@@ -14,16 +14,16 @@ Architecture overview:
        shared POSIX `/dev/shm` pinned mmap across all TP ranks (`SharedHostKVPool`).
     2. Indexer K (176 B/tok) and SWA-128 remain in GPU HBM; the tiny 3 MiB
        `CompressorStateCache` is allocated statically outside the HMA pool so
-       Indexer K keeps 128-tok block granularity with <1% padding overhead.
+       Indexer K keeps clean block granularity with <1% padding overhead.
        On 2.20 GB GPU KV budget this expands active GPU-indexed capacity from
-       2.01M -> ~8.3M-10.7M tokens (Mode A).
+       2.01M -> ~8.3M-10.7M tokens (and 3.07M -> 12.26M-15.92M on 4D 3.10 GB).
     3. Each source layer owns one unified GPU slab (`gpu_slab`) holding:
          - block 0: null block
          - blocks [1 .. 1 + 2*max_reqs): per-request GPU Resident Active Tail
            (newest 2 blocks = 256 tokens/req, eliminating same-layer & next-step
             RAW races and enabling whole-block 512B-aligned 1/4 D2H flushes)
-         - remaining blocks: per-request GPU Hot-Buffer (4K slots for cr=2,
-           8K slots for cr=1).
+         - remaining blocks: per-request GPU Hot-Buffer (default 2-Tier:
+           4096 slots/req for c<=32, 1024 for c=33..64, sharing 144 MiB).
        Because Resident Tail and Hot-Buffer share one base pointer and
        `cmp_block_bytes` stride, `SparseMlaPartial` / `SparseMlaMerge` CuTe DSL
        kernels require ZERO modifications.
@@ -39,10 +39,6 @@ Architecture overview:
     5. Prefill uses the same sparse Top-512 gather into a separate temporary
        GPU staging buffer (SM80 prefill is already sparse and never needs to
        stage full context KV).
-    6. Mode B (`VLLM_DSV41_HOST_KV_MODE=b`) additionally reserves 4 Indexer K
-       backup regions in the same shared Host pool and decouples
-       `gpu_indexer_block_table` from `host_cmp_block_table`, enabling
-       20M-30M+ idle sessions with ~1.2 ms 128K Indexer K restore.
 """
 
 from __future__ import annotations
@@ -64,7 +60,6 @@ from vllm.utils.host_memory import pin_tensor, unpin_tensor
 logger = init_logger(__name__)
 
 NVFP4_RECORD_BYTES = 288
-INDEXER_K_RECORD_BYTES = 68
 ACTIVE_TAIL_BLOCKS = 2
 P2P_RING_GENERATIONS = 3
 # Default KV source layers in DeepSeek-V4.1-Flash
@@ -73,15 +68,6 @@ DEFAULT_KV_SOURCE_LAYERS = (2, 8, 14, 20)
 
 def host_kv_offload_enabled() -> bool:
     return os.environ.get("VLLM_DSV41_HOST_KV_OFFLOAD", "0") == "1"
-
-
-def host_kv_offload_mode() -> str:
-    mode = os.environ.get("VLLM_DSV41_HOST_KV_MODE", "a").strip().lower()
-    if mode not in ("a", "b"):
-        raise ValueError(
-            f"VLLM_DSV41_HOST_KV_MODE must be 'a' or 'b', got {mode!r}"
-        )
-    return mode
 
 
 def _env_int(name: str, default: int) -> int:
@@ -713,11 +699,6 @@ class SourceLayerSpec:
     def cmp_block_bytes(self) -> int:
         return self.states_per_block * NVFP4_RECORD_BYTES
 
-    @property
-    def idx_block_bytes(self) -> int:
-        raw = self.states_per_block * INDEXER_K_RECORD_BYTES
-        return ((raw + 511) // 512) * 512
-
 
 class SharedHostKVPool:
     """1x shared POSIX `/dev/shm` pinned Host RAM pool across local TP ranks."""
@@ -726,31 +707,23 @@ class SharedHostKVPool:
         self,
         specs: list[SourceLayerSpec],
         host_num_blocks: int,
-        include_indexer_k: bool,
         tp_group: dist.ProcessGroup | None,
         tp_rank: int,
         tp_size: int,
     ) -> None:
         self.specs = specs
         self.host_num_blocks = host_num_blocks
-        self.include_indexer_k = include_indexer_k
         self.tp_rank = tp_rank
         self.tp_size = tp_size
 
         # Compute page-aligned offsets for each layer tensor inside one /dev/shm file
         offset = 0
         self.cmp_layout: dict[int, tuple[int, int, int]] = {}  # lid -> (off, rows, bytes)
-        self.idx_layout: dict[int, tuple[int, int, int]] = {}
         for sp in specs:
             rows = host_num_blocks * sp.states_per_block
             nbytes = rows * NVFP4_RECORD_BYTES
             self.cmp_layout[sp.layer_id] = (offset, rows, nbytes)
             offset = ((offset + nbytes + 4095) // 4096) * 4096
-        if include_indexer_k:
-            for sp in specs:
-                nbytes = host_num_blocks * sp.idx_block_bytes
-                self.idx_layout[sp.layer_id] = (offset, host_num_blocks, nbytes)
-                offset = ((offset + nbytes + 4095) // 4096) * 4096
         self.total_bytes = max(4096, offset)
 
         # Safety check against MemAvailable on rank 0
@@ -819,19 +792,12 @@ class SharedHostKVPool:
             self.cmp_caches[lid] = self._raw_tensor[off : off + nbytes].view(
                 rows, NVFP4_RECORD_BYTES
             )
-        self.idx_caches: dict[int, torch.Tensor] = {}
-        for lid, (off, blks, nbytes) in self.idx_layout.items():
-            self.idx_caches[lid] = self._raw_tensor[off : off + nbytes].view(
-                blks, nbytes // blks
-            )
 
         if tp_rank == 0:
             logger.info(
-                "Allocated 1x shared DSV41 Host KV pool: %.2f GiB (%d blocks, "
-                "include_indexer_k=%s, shm=%s)",
+                "Allocated 1x shared DSV41 Host KV pool: %.2f GiB (%d blocks, shm=%s)",
                 self.total_bytes / 1024**3,
                 host_num_blocks,
-                include_indexer_k,
                 shm_path,
             )
 
@@ -847,7 +813,6 @@ class SharedHostKVPool:
                 pass
             self._pinned = False
         self.cmp_caches.clear()
-        self.idx_caches.clear()
         if hasattr(self, "_raw_tensor"):
             del self._raw_tensor
         if hasattr(self, "_mm"):
@@ -1112,10 +1077,8 @@ class DSV41HostKVOffloadManager:
         tp_cpu_group: dist.ProcessGroup | None = None,
         tp_rank: int = 0,
         tp_size: int = 1,
-        mode: str = "a",
         p2p_threshold: int | None = None,
     ) -> None:
-        self.mode = mode
         self.device = device
         self.tp_group = tp_group
         self.tp_cpu_group = tp_cpu_group
@@ -1134,7 +1097,6 @@ class DSV41HostKVOffloadManager:
         self.host_pool = SharedHostKVPool(
             specs=specs,
             host_num_blocks=host_num_blocks,
-            include_indexer_k=(mode == "b"),
             tp_group=tp_cpu_group if tp_cpu_group is not None else tp_group,
             tp_rank=tp_rank,
             tp_size=tp_size,
@@ -1251,23 +1213,7 @@ class DSV41HostKVOffloadManager:
         self.request_state_indices = torch.full(
             (max_num_reqs,), -1, dtype=torch.int32, device=device
         )
-        # Mode A: host_cmp_block_table == gpu_indexer_block_table (None override).
-        # Mode B: pre-allocate static-address GPU block table so FULL CUDA Graph
-        # captures the exact pointer with zero per-step reallocation.
         self.max_num_pages = max_num_pages
-        self._mode_b_connector: Any = None
-        self._last_batch_req_ids: tuple[str, ...] = ()
-        self._prev_host_bt_req_ids: tuple[str, ...] = ()
-        if mode == "b":
-            self.host_cmp_block_table_override: torch.Tensor | None = torch.zeros(
-                (max_num_reqs, max_num_pages), dtype=torch.int32, device=device
-            )
-            self._host_bt_cpu: torch.Tensor | None = torch.zeros(
-                (max_num_reqs, max_num_pages), dtype=torch.int32, pin_memory=True
-            )
-        else:
-            self.host_cmp_block_table_override = None
-            self._host_bt_cpu = None
 
         # Pre-allocated scratch for static CompressorStateCache ring slot_mapping
         self._comp_slot_buf = torch.empty(
@@ -1304,13 +1250,7 @@ class DSV41HostKVOffloadManager:
         req_ids: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         """Update static per-step request_state_indices & shared hot_bt_batch
-        in 1 fused single-CTA Triton kernel (~8 us, zero allocations).
-
-        In Mode B, also synchronizes the decoupled `host_cmp_block_table_override`
-        with exact worker batch ordering (`[decodes..., prefills...]`), doing
-        ZERO GPU work on steady decode steps (99% of steps) when neither the
-        active request tuple nor any page mapping changed.
-        """
+        in 1 fused single-CTA Triton kernel (~8 us, zero allocations)."""
         if torch.cuda.is_current_stream_capturing():
             return
         n = min(max(num_reqs, 0), self.max_num_reqs)
@@ -1415,59 +1355,6 @@ class DSV41HostKVOffloadManager:
                     )
                     self._prev_hi_slots = slots_tuple
 
-        # Record exact worker batch req_ids order (`[decodes..., prefills...]`)
-        # for Mode B `bind_connector_metadata` (which runs right after
-        # `prepare_inputs` and right before CUDA Graph replay / eager forward).
-        if req_ids is not None:
-            self._last_batch_req_ids = tuple(req_ids[:n])
-
-    def _sync_mode_b_host_bt(self, batch_req_ids: list[str] | tuple[str, ...]) -> None:
-        conn = self._mode_b_connector
-        req_tuple = tuple(batch_req_ids)
-        same_order = req_tuple == self._prev_host_bt_req_ids
-        if same_order and not conn.host_bt_dirty:
-            return
-        assert self.host_cmp_block_table_override is not None
-        assert self._host_bt_cpu is not None
-        n = len(req_tuple)
-        if n == 0:
-            self._prev_host_bt_req_ids = ()
-            conn.host_bt_dirty = False
-            conn.dirty_req_ids.clear()
-            return
-        cpu_bt = self._host_bt_cpu
-        req_map = conn._worker_req_host_bt_cpu
-        dirty_set = conn.dirty_req_ids
-        if same_order and dirty_set:
-            # Fast path: only update the 1-2 requests that just crossed a 512-tok
-            # page boundary, copying ONLY those dirty rows asynchronously (~2 us).
-            for b_idx, rid in enumerate(req_tuple):
-                if rid not in dirty_set:
-                    continue
-                pages = req_map.get(rid)
-                if pages:
-                    plen = min(len(pages), self.max_num_pages)
-                    cpu_bt[b_idx, :plen] = torch.tensor(pages[:plen], dtype=torch.int32)
-                    self.host_cmp_block_table_override[b_idx, :plen].copy_(
-                        cpu_bt[b_idx, :plen], non_blocking=True
-                    )
-        else:
-            max_cols = 0
-            for b_idx, rid in enumerate(req_tuple):
-                pages = req_map.get(rid)
-                if pages:
-                    plen = min(len(pages), self.max_num_pages)
-                    cpu_bt[b_idx, :plen] = torch.tensor(pages[:plen], dtype=torch.int32)
-                    if plen > max_cols:
-                        max_cols = plen
-            if max_cols > 0:
-                self.host_cmp_block_table_override[:n, :max_cols].copy_(
-                    cpu_bt[:n, :max_cols], non_blocking=True
-                )
-        self._prev_host_bt_req_ids = req_tuple
-        conn.host_bt_dirty = False
-        dirty_set.clear()
-
     def compute_compressor_static_ring_slots(
         self,
         token_to_req_indices: torch.Tensor,
@@ -1543,7 +1430,6 @@ class DSV41HostKVOffloadManager:
             rank=self.tp_rank,
             world=self.tp_size,
             num_tail_tokens=tail_tokens,
-            host_bt=self.host_cmp_block_table_override,
         )
         # For prefill chunks across TP>1, ensure all 4 ranks' 1/4 writes have
         # reached Host RAM before any rank reads newly written prefill blocks.
@@ -1554,11 +1440,7 @@ class DSV41HostKVOffloadManager:
             # Populate each prefill request's clean 1-page active tail from
             # pristine Host RAM (so partial last pages seamlessly transition to
             # decode without any stale resident_bt entries on earlier pages).
-            src_bt = (
-                self.host_cmp_block_table_override
-                if self.host_cmp_block_table_override is not None
-                else block_table
-            )
+            src_bt = block_table
             if (
                 num_prefills > 0
                 and seq_lens is not None
@@ -1640,11 +1522,7 @@ class DSV41HostKVOffloadManager:
         assert topk == self.topk
         assert T <= st.max_decode_tokens
 
-        source_bt = (
-            self.host_cmp_block_table_override
-            if self.host_cmp_block_table_override is not None
-            else gpu_indexer_block_table
-        )
+        source_bt = gpu_indexer_block_table
         hot_indices = st.hot_indices[:T]
         valid_counts = st.valid_counts[:T]
         swap_h = st.swap_h[:T]
@@ -2083,11 +1961,8 @@ def ensure_host_kv_offload_manager(
             )
             _REGISTERED_SOURCE_SPECS[k] = sp
         specs.append(sp)
-    mode = host_kv_offload_mode()
-    host_gb = _env_float("VLLM_DSV41_HOST_KV_GB", 24.0 if mode == "b" else 0.0)
+    host_gb = _env_float("VLLM_DSV41_HOST_KV_GB", 0.0)
     bytes_per_block = sum(sp.cmp_block_bytes for sp in specs)
-    if mode == "b":
-        bytes_per_block += sum(sp.idx_block_bytes for sp in specs)
     if host_gb > 0.0:
         host_num_blocks = max(
             num_gpu_blocks, int((host_gb * (1024**3)) // bytes_per_block)
@@ -2128,7 +2003,6 @@ def ensure_host_kv_offload_manager(
         tp_cpu_group=tp_cpu_group,
         tp_rank=tp_rank,
         tp_size=tp_size,
-        mode=mode,
     )
     return _MANAGER
 

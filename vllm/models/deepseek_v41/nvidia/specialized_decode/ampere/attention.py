@@ -520,15 +520,10 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
                                 compressed_lens,
                             )
                     else:
-                        prefill_bt = (
-                            offload_mgr.host_cmp_block_table_override
-                            if offload_mgr.host_cmp_block_table_override is not None
-                            else compressed_metadata.block_table
-                        )
                         g_idx, g_lens = compute_global_topk_indices_and_lens(
                             self.topk_indices_buffer[rows],
                             swa_metadata.token_to_req_indices[rows],
-                            prefill_bt,
+                            compressed_metadata.block_table,
                             blk_size,
                             swa_metadata.is_valid_token[rows],
                         )
@@ -682,15 +677,10 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
                     # Row-sharded prefill/decode: each rank owns disjoint rows
                     # [r_lo, r_hi) -> distributed=False avoids collective mismatch
                     # and naturally pulls only this rank's 1/4 slice over PCIe.
-                    prefill_bt = (
-                        offload_mgr.host_cmp_block_table_override
-                        if offload_mgr.host_cmp_block_table_override is not None
-                        else compressed_metadata.block_table
-                    )
                     g_idx, g_lens = compute_global_topk_indices_and_lens(
                         self.topk_indices_buffer[rows],
                         swa_metadata.token_to_req_indices[rows],
-                        prefill_bt,
+                        compressed_metadata.block_table,
                         blk_size,
                         swa_metadata.is_valid_token[rows],
                     )
