@@ -1,297 +1,162 @@
-# DeepSeek V4.1 Flash on SM80 GPUs (Pure TP4 80G, optional TEP4 & PP6 CMP 170HX)
+# DeepSeek-V4.1-Flash on SM80 GPUs
 
-Reproducible patch series, self-contained native CUDA/C++ extensions, and Podman Compose
-deployments for `deepseek-ai/DeepSeek-V4.1-Flash-1017` built directly on official
-`vllm-project/vllm` for SM80 GPUs:
+Ready-to-run Podman Compose deployments and prebuilt GHCR images for
+`deepseek-ai/DeepSeek-V4.1-Flash-1017` on NVIDIA SM80 GPUs (A100 / CMP 170HX),
+using unmodified official weights.
 
-- **Default — 4x 80G SM80 Pure TP4 (`compose.yml` / `.env.example`)**: `TP=4, EP=1, DCP=1, PP=1`
-  (`NI=576`, all `384` routed experts sharded 1/4 per rank for 100% load balance across decode and
-  prefill, `nvfp4_ds_mla` KV cache, `2,014,502` GPU KV tokens = `1.92x 1M` at `2.20 GB/rank` +
-  LMCache 8 GiB L1 / 500 GiB L2, topology-aware NVLink / PCIe P2P collectives).
-  *(Legacy `TEP4` remains supported by adding `--enable-expert-parallel`, auto-selecting `tep4_fused`.)*
-- **Optional — 6x 80G SM80 PD Disaggregation (`compose.pd.yml` / `.env.pd.example`)**: `TP=4`
-  Decode (`tp4_decode`, `mnbt=1024`, `3.0 GB` KV = `3,068,748` tokens) + `TP=2` YOCO Encoder-Only
-  Prefill (`tp2_prefill`, layers `0..20`, `VLLM_DSV41_PREFILL_ROW_SHARD_ATTN=1`, `mnbt=8192`,
-  `4.0 GB` KV = `3,487,248` tokens, concurrent SJF scheduling) + shared LMCache (`890 B/tok`,
-  8 global YOCO layers) + cross-container zero-copy `/mnt/engram-shm` + patched PD Router
-  (`VLLM_ROUTER_MIN_PREFILL_TOKENS=1024` bypass + `VLLM_ROUTER_PREFILL_SJF=1`).
-- **Optional — 6x CMP 170HX PP6 (`compose.pp6.yml` / `.env.pp6.example`)**: `TP=1 x PP=6`
-  (`7,7,7,7,7,5`, LMCache KV tier, CPU Engram offload).
-- **Optional — 6x 80G SM80 High-Concurrency `TP=2 x DP=3 x EP=6` (`compose.dp3-ep6.yml` / `.env.dp3-ep6.example`)**:
-  Backbone `TP=2 x DP=3 x EP=6` (`NI=2304, SP=True, round_robin`, `64` experts/GPU) + local PIX
-  `TP=2 EP=1` DSpark (`NI=1152`), `192` concurrent requests (`64/DP`), shared `/mnt/engram-shm`
-  UVA table, HBM-resident Vision Tower + `embed_tokens`, `VLLM_DSV41_OPT_PROFILE=tp2_dp3_ep6`,
-  and `--renderer-num-workers=4`. *(Kept as a separate optional compose rather than the default;
-  measured at strict `180 W` stock clocks: `prose c=1` `91.4 st/s`, `prose c=16` `1,562 tok/s`,
-  `prose c=48` `2,906 tok/s`, `prose c=192` `5,328 / 5,025 tok/s`, `prefill 64K c=3` `22,217 tok/s`.)*
-
-## Repository Branch Layout & Source
-
-This repository uses a two-branch layout (exact upstream commits and Docker base
-image digests are pinned in [`../../manifests/vllm.env`](../../manifests/vllm.env)
-and [`../../manifests/lmcache.env`](../../manifests/lmcache.env)):
-
-- **`vllm` branch**: Complete patched vLLM source tree (official upstream snapshot followed
-  by feature-scoped commits matching `patches/` 1:1).
-- **`main` branch**: Deployment compose files (default TEP4 `compose.yml`, optional PP6
-  `compose.pp6.yml`), self-contained native CUDA/C++ extensions (`native/`), build scripts
-  (`scripts/build-deepseek-v41-image.sh`, consuming our `vllm` branch by default), offline
-  test suites, and auditable patch archive (`patches/`).
-- **Shared LMCache layer**: official LMCache v0.5.5 + `../../patches/lmcache/0001..0010`
-  (client `.so` modules automatically rebuilt against the official vLLM base PyTorch ABI).
-- **Prebuilt GHCR images**:
-  - `ghcr.io/canoziia/vllm-sm80:latest` (unified SM80 vLLM image — works across TEP4, PP6, other DeepSeek splits, and non-DeepSeek models)
-  - `ghcr.io/canoziia/vllm-sm80/lmcache-server:latest` (shared LMCache server)
-
-### Self-Contained Native Extensions (`models/deepseek-v4.1-flash/native/`)
-
-All seven native extensions are built from source during `scripts/build-deepseek-v41-image.sh`:
-
-| directory | artifact | purpose |
-|---|---|---|
-| `native/dsv4_moe` | `vllm/_dsv4_moe_C.abi3.so` | SM80 weight-streaming MXFP4 MoE decode (`w13`/`w2`), fused SwiGLU, single-CTA deterministic align |
-| `native/dsv41_dense_mxfp8` | `vllm/_dsv41_dense_mxfp8.so` | 1x-HBM dense MXFP8 decode GEMMs (`M <= 192`), split `wq_b + indexer.wq_b` epilogue, `splitk_m8` |
-| `native/dsv41_indexer` | `vllm/_dsv41_indexer_C.abi3.so` | Fast CUDA prefill sparse-indexer logits + top-512 / top-2048 writer |
-| `native/dsv41_swa` | `vllm/_dsv41_swa_C.abi3.so` | In-place ragged sliding-window metadata builder |
-| `native/dsv41_r2` | `vllm/_dsv41_r2_C.abi3.so` | Single-kernel `fused_gate_topk_align` + `dsv4_topk_v2` (with `is_padding` & `bias_vl`), `w2_splitk_ep` (256-col + fused shared `__hadd2`), C++ Tensor-Core `woa_mxfp8_splitk`, `tp_greedy_*` local verification, `dequant_marlin_mxfp8` |
-| `native/dsv41_pcie_dma` | `vllm/_dsv41_pcie_dma_C.so` | O(1) `K = 3` triple-buffered Copy-Engine Ring DMA (`ce_reduce_scatter`, `ce_all_gather`, `ce_all_reduce_inplace`) with 64-bit bidirectional PTX ACK |
-| `native/dsv41_engram_cpu` | `.../common/_dsv41_engram_cpu.so` | OpenMP + AVX2/FMA packed 264 B FP8+UE8M0 host Engram gather |
-
-## Pure TP4 Deployment (`4x 80G SM80`, Default) & Automatic NVLink / PCIe Detection
-
-```text
-TP4 (EP=1, NI=576, E=384), DCP1, PP1
-DSpark K=5, TP-local greedy verification + adaptive verification (COST_MS_TP4)
-max_model_len=1,048,576
-max_num_batched_tokens=3072
-max_num_seqs=32
-KV=nvfp4_ds_mla (2,014,502 GPU KV tokens at 2.20 GB/rank = 1.92x 1M + LMCache 8 GiB L1 / 500 GiB L2)
-CPU Engram offload (2x 94.4 GiB packed 264B rows), CPU Vision offload
-VLLM_DSV41_OPT_PROFILE=auto   # auto-selects tp4_fused for Pure TP=4 (or tep4_fused with --enable-expert-parallel)
-```
-
-### Zero-Edit Migration Between Parallelism Splits, PCIe P2P, and NVLink
-
-`VLLM_DSV41_OPT_PROFILE=auto` (baked into `ghcr.io/canoziia/vllm-sm80:latest` by default)
-inspects the model `config.json` and launch parallelism at startup:
-
-- **Non-DeepSeek models**: completely untouched (100% standard upstream vLLM).
-- **DeepSeek-V4.1 Pure `TP=4` (`PP=1`, default)**: automatically selects `tp4_fused`
-  (`NI=576` weight-streaming MXFP4 W13/W2 with GPU-side dynamic `nblk` Split-K `dynks`,
-  `DeferringMarlinExperts` + 3-regime push-Lamport finalize across all `M=1..192`,
-  5×-bandwidth-reduced Engram Local Partial-Dot for `M >= 160`, `fused_gate_topk_align` for
-  `local_e <= 384`, and online self-calibrating `OnlineCostModel` anchored to `COST_MS_TP4`),
-  and queries `ampere_peer_topology()` at worker startup via `cudaDevP2PAttrPerformanceRank` / NVML:
-  - **PCIe Gen4 P2P (`"pcie"`)**: runs 3-regime push-Lamport AllReduce (`OneShot` `M=1..2`,
-    `TwoShot` `M=3..15`, `Ring` `M=16..192` with Hop-0 PCIe overlap and deferred sentinel reset)
-    across all decode batch sizes (`c=1..32`), single-kernel Lamport symmetric-memory exchange
-    (`markov_symm.py`) across the 5 DSpark Markov steps, and Copy-Engine Ring DMA Row-Sharded
-    prefill (`24.5 GB/s` P2P ring).
-  - **NVLink (`"nvlink"`)**: automatically unlocks full `MAX_ROWS = 192` two-shot CuTe
-    Lamport AllReduce (`ring_min_rows = 0`) and column AllGather across all decode batch sizes.
-- **DeepSeek-V4.1 Legacy `TP=4 + EP=4` (`--enable-expert-parallel`)**: automatically selects `tep4_fused`.
-- **DeepSeek-V4.1 `PP > 1` (e.g. 6x CMP 170HX PP6)**: automatically selects `default`
-  (or `verification` when `enable_adaptive_verification: true`).
-- **Other DeepSeek-V4.1 `TP > 1` splits (e.g. TP2 / TP8)**: automatically selects `tp_auto`
-  (or `tp_auto_verification`).
-
-Moving the same container image between Pure TP4 / TEP4 / PP6 or PCIe / NVLink SM80 hosts requires
-**zero `.py` changes**.
-
-### Host BIOS & PCIe P2P Tuning (Important for Cross-RC `NODE` / Dual-Socket `SYS`)
-
-PCIe P2P latency and bandwidth across CPU Root Complexes (`NODE`/`PHB`) or dual-socket interconnects
-(`SYS` / xGMI / UPI) are highly sensitive to motherboard BIOS defaults. Before attributing slow
-cross-RC / cross-socket P2P to software, verify the host platform first:
-
-- **AMD EPYC Data Fabric / xGMI Power Saving (Critical on `NODE` & `SYS`)**:
-  - `DF Cstates` = **Disabled**
-  - `APBDIS` = **1** with `Fixed SOC Pstate` = **P0** (prevents Data Fabric / SDP clock downscaling
-    that causes 2×–3× latency cliffs during bursty P2P collectives)
-  - On dual-socket `SYS` deployments: `xGMI Link Width Control` = **Full Width** and
-    `Force xGMI Link Max Speed` = **Max (e.g. 18 Gbps)** (on dual-socket EPYC Milan this restores
-    cross-socket hardware P2P to `~4–5 µs`, `20 GB/s` unidirectional / `40 GB/s` bidirectional)
-  - `Global C-state Control` = **Disabled** + Linux `cpupower frequency-set -g performance`
-    (eliminates 2–3 ms `c=1` CPU wake-up / scheduler jitter)
-- **PCIe P2P / ACS / IOMMU**:
-  - `Above 4G Decoding` = **Enabled**, `Re-Size BAR Support` = **Enabled**
-  - `ACS` = **Disabled** in BIOS (or kernel `pci=disable_acs_redir=...` on PCIe switch ports)
-  - `IOMMU` = **Disabled** or Linux kernel parameter `iommu=pt`
-  - `PCIe Ten Bit Tag Support` = **Enabled** (when exposed by BIOS/AGESA, expands in-flight PCIe
-    request tags across NBIO root complexes)
-- **Host PCIe Relaxed Ordering (`NVreg_EnablePCIERelaxedOrderingMode`)**: keep the default `0` on
-  single-switch `PIX` hosts (where P2P already saturates PCIe Gen4 x16; enabling `1` trades
-  `+1.8–2.7%` cold prefill throughput for `~0.07–0.89 ms/step` decode sync latency regression
-  across 86 per-step barriers). On `PHB` / `NODE` / `SYS` topologies traversing the CPU Root
-  Complex, `1` may yield larger P2P/DMA gains and is worth benchmarking locally.
-- **Cross-RC 4-GPU `pcie_node` Collectives (`VLLM_DSV41_AMPERE_PCIE_COLLECTIVES=1`)**:
-  - Automatically uses contention-free 2-hop `RecDouble` (`M <= 2`) + 6-hop `Ring` (`M >= 3`)
-    Lamport AllReduce (avoiding All-to-All NBIO posted-write credit starvation on switchless
-    `NODE`/`PHB` hosts).
-  - `VLLM_DSV41_AMPERE_COLUMN_GATHER_MAX_ROW_BYTES`: optional per-row byte cap above which
-    `AmpereAllGather` (`columns.py` / `indexer.py`) falls back to NCCL Ring. Defaults to `64` on
-    `pcie_node` + AMD Family 23 (EPYC Rome), and uncapped (`0`) on EPYC Milan/Genoa (Family 25+)
-    and Intel. Because NBIO behavior can vary across motherboards/AGESA/BIOS settings, override
-    explicitly (`0` = always CuTe, `64` = NCCL fallback for large gathers) when benchmarking your
-    hardware.
-
-### Quickstart (Prebuilt GHCR Images)
-
-```bash
-# Default: 4x 80G SM80 Pure TP4 (PCIe P2P or NVLink)
-cd models/deepseek-v4.1-flash
-cp .env.example .env
-chmod 600 .env
-# Edit VLLM_API_KEY, MODEL_ROOT, cache/LMCache paths, and DSV41_GPU_0..3 in .env
-
-podman compose --podman-run-args=--ipc=host up -d
-podman logs -f deepseek-v4.1-flash-tp4
-
-# Optional: 6x CMP 170HX PP6 (7,7,7,7,7,5)
-# cp .env.pp6.example .env
-# chmod 600 .env
-# podman compose -f compose.pp6.yml --podman-run-args=--ipc=host up -d
-```
-
-### Validate & Build Locally (Optional)
-
-```bash
-# 1. Offline validation gate (all test suites + py_compile, no container build):
-VALIDATE_ONLY=1 bash scripts/build-deepseek-v41-image.sh
-
-# 2. Build the unified SM80 vLLM image locally from our `vllm` branch + native extensions:
-CONTAINER_ENGINE=podman \
-OUTPUT_IMAGE=localhost/vllm-sm80:latest \
-bash scripts/build-deepseek-v41-image.sh
-```
-
-Host paths in `.env*.example` and Compose defaults (`/srv/models`, `/root/app/...`) are
-examples; set the real paths for your host in `.env`. Never commit `.env`, API keys,
-model weights, benchmark results, host addresses, or host disk UUIDs.
-
-## Optimisation Profiles (`vllm/dsv41_opt_profile.py`)
-
-`VLLM_DSV41_OPT_PROFILE` applies profile defaults via `os.environ.setdefault` in
-`vllm.env_override` before any other vLLM import, so individual environment variables
-always take precedence:
-
-| profile | target topology | description |
-|---|---|---|
-| `auto` (image default) | Any SM80 / any model | Inspects model `config.json` + `-tp`/`-pp`/`-dp`/`--enable-expert-parallel`: leaves non-DeepSeek models untouched; selects `tp4_fused` for Pure TP4, `tep4_fused` for 4-GPU TEP4, `tp2_prefill` for TP2 YOCO prefill, `default`/`verification` for PP>1, `tp_auto` for other TP>1. Auto-enables `VLLM_DSV41_OFFLOAD_VISION_EMBED=1` only when weight-sharding GPUs (`tp * pp * (dp if ep else 1)`) `< 6`, and `0` for `>= 6` GPUs |
-| `tp4_fused` (4×80G default) | 4x 80G Pure TP4 (PCIe or NVLink) | Pure TP4 PD-mixed deep-fusion profile (`EP=1, NI=576`): 3-regime push-Lamport finalize (`OneShot M=1..2`, `TwoShot M=3..15`, `Ring M=16..192`), GPU-side `dynks` W13 + occ=5 `M=4..6`, Engram Local Partial-Dot (`M>=160`), `fused_gate_topk_align` (`local_e<=384`), `moe_prefill` split-list (`NI=576`), online self-calibrating `OnlineCostModel` + `COST_MS_TP4` |
-| `tp4_decode` | 4x 80G PD Decode (`compose.pd.yml`) | Inherits full `tp4_fused` decode/DSpark fusions while disabling unused prefill-only DMA/overlap/MXFP8-cuBLAS slabs and setting `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32`, freeing ~650 MiB/GPU for `3.0 GB` KV (`3,068,748` tokens) at `mnbt=1024` |
-| `tp2_prefill` | 2x 80G PD YOCO Prefill (`compose.pd.yml`) | Encoder-only YOCO prefill (`VLLM_DSV41_YOCO_PREFILL_ONLY=1`, layers `0..20`), row-sharded replicated attention (`VLLM_DSV41_PREFILL_ROW_SHARD_ATTN=1`), whole-MoE (`2mb_moe=0`), `moe_prefill` split-list (`NI=1152`), `mnbt=8192`, `4.0 GB` KV (`3,487,248` tokens) |
-| `default` | PP6 / general SM80 | Base 1x-HBM MXFP8/MXFP4 decode & long-context prefill kernels |
-| `verification` | PP6 + DSpark | Adds sub-width & mixed-`spec_k` FULL CUDA graphs, metadata replay, live-load PP cohorts |
-| `tp_auto` / `tp_auto_verification` | General DeepSeek TP>1 | TP-safe SM80 optimisations (Engram NUMA interleave, FP8 `wo_a`, vision offload, cuBLAS MXFP8 prefill, topology-aware collectives) |
-| `tep4_verification` | 4x 80G legacy TEP4 | Baseline SM80 adaptive-verification profile (`nvfp4_ds_mla`, CPU vision offload, `COST_MS_BASE`) |
-| `tep4_fused` | 4x 80G legacy TEP4 (PCIe or NVLink) | Legacy TEP4 (`TP=4 + EP=4`) deep-fusion profile (`w2_splitk_ep` + fused shared add, `COST_MS_FUSED`) |
-| `off` / `0` | Any | Disables all automatic profile overrides |
-
-## Preserved API & Serving Contracts
-
-- **Multimodal Vision CPU Offload (`VLLM_DSV41_OFFLOAD_VISION_EMBED=1`)**: keeps the vision
-  tower on CPU RAM (`0 B` permanent GPU HBM) while preserving full image understanding and
-  in-graph pure-text token embedding (`VLLM_DSV41_IN_GRAPH_TEXT_EMBED=1`).
-- **Checkpoint `1017` Encoding (`deepseek_v41_encoding.py`)**: `low`/`high`/`max` = `50`/`75`/`100`
-  (accepting legacy `xhigh` -> `max`), tool namespaces (`ns::name`), and preserved reasoning across
-  tool-result turns (`tests/test_dsv41_encoding_1017.py`).
-- **Top-Level Thinking Switch (`deepseek_thinking.py`)**: `"thinking": {"type": "enabled" | "disabled"}`
-  mapped cleanly before tokenizer and reasoning parser (`tests/test_deepseek_thinking.py`).
-- **Adaptive & Manual Speculative Widths**: `enable_adaptive_verification: true` uses the
-  request-local measured policy (`dsv41_measured_policy.py`); per-request `"vllm_xargs": {"spec_k": 0..5}`
-  overrides verification depth cleanly.
-- **SSE Keep-Alive & Detailed Spec Metrics**: `--sse-keep-alive-interval` and
-  `--per-request-spec-decode-metrics=detailed` supported out of the box.
-
-## Measured Pure TP4 Benchmarks (`4x 80G SM80 PCIe Gen4`, `compose.yml` + LMCache)
-
-Measured on the live `compose.yml` stack (`TP=4, EP=1, NI=576`, `nvfp4_ds_mla`,
-`VLLM_KV_CACHE_MEMORY=2200000000` -> `2,014,502` GPU KV tokens = `1.92x 1M`,
-LMCache `8 GiB` L1 RAM + `500 GiB` NVMe L2, `max_num_batched_tokens=3072`,
-`VLLM_DSV41_OPT_PROFILE=auto` (`tp4_fused`), `enable_adaptive_verification=true`, `0` OOM across
-full 1M prefill + 32-concurrency stress).
-
-### Cold Prefill (`tok/s`, `c=1`, `cached_tokens=0`, async streaming to LMCache L1 + L2)
-
-| Target Length | 180W Power Cap | 250W Power Limit | 250W vs 180W |
-|---:|---:|---:|---:|
-| **64K** | **11,287.6** | **12,911.9** | +14.4% |
-| **128K** | **11,913.0** | **12,803.8** | +7.5% |
-| **256K** | **11,454.2** | **12,417.1** | +8.4% |
-| **512K** | **10,324.8** | **11,555.2** | +11.9% |
-| **1M** | **8,898.4** | **9,842.6** | +10.6% |
-
-### Decode Throughput & Step Latency (`full_batch_tok_s` / `step_ms`, `max_tokens=500`)
-
-#### 180W Power Cap (`RO=0`, `0` OOM across full 1M prefill + 32-concurrency stress)
-
-| Concurrency `c` | `prose` | `code` | `counting` |
-|---:|---:|---:|---:|
-| **1** | **250.2** (`7.85 ms`, acc 1.96) | **577.5** (`9.56 ms`, acc 5.46) | **670.7** (`8.86 ms`, acc 5.88) |
-| **2** | **400.5** (`9.43 ms`, acc 1.89) | **849.2** (`13.12 ms`, acc 5.47) | **1,067.0** (`11.19 ms`, acc 5.88) |
-| **4** | **665.3** (`11.33 ms`, acc 1.89) | **1,339.0** (`16.63 ms`, acc 5.42) | **1,754.8** (`13.64 ms`, acc 5.88) |
-| **8** | **1,037.4** (`13.49 ms`, acc 1.75) | **1,884.8** (`23.54 ms`, acc 5.40) | **2,540.5** (`18.87 ms`, acc 5.88) |
-| **16** | **1,319.3** (`21.33 ms`, acc 1.77) | **2,604.4** (`33.99 ms`, acc 5.38) | **3,202.8** (`29.95 ms`, acc 5.88) |
-| **32** | **1,740.8** (`32.50 ms`, acc 1.76) | **3,317.9** (`52.89 ms`, acc 5.46) | **3,918.5** (`48.98 ms`, acc 5.88) |
-
-#### 250W Power Limit (`RO=0`, `0` OOM across full 1M prefill + 32-concurrency stress)
-
-| Concurrency `c` | `prose` | `code` | `counting` |
-|---:|---:|---:|---:|
-| **1** | **278.3** (`7.73 ms`, acc 2.15) | **621.9** (`8.88 ms`, acc 5.46) | **718.5** (`8.27 ms`, acc 5.88) |
-| **2** | **432.4** (`8.76 ms`, acc 1.89) | **936.8** (`11.89 ms`, acc 5.47) | **1,152.5** (`10.36 ms`, acc 5.88) |
-| **4** | **719.9** (`10.80 ms`, acc 1.95) | **1,403.9** (`15.66 ms`, acc 5.48) | **1,818.8** (`13.16 ms`, acc 5.88) |
-| **8** | **1,098.7** (`13.77 ms`, acc 1.88) | **2,141.1** (`20.62 ms`, acc 5.46) | **2,767.0** (`17.32 ms`, acc 5.88) |
-| **16** | **1,460.6** (`21.26 ms`, acc 1.94) | **2,858.0** (`30.44 ms`, acc 5.40) | **3,572.1** (`26.86 ms`, acc 5.88) |
-| **32** | **1,979.7** (`26.59 ms`, acc 1.65) | **3,624.4** (`47.96 ms`, acc 5.44) | **4,310.0** (`44.53 ms`, acc 5.88) |
-
-### Long-Context Decode (`64K` Prompt Context, 180W Power Cap)
-
-| Concurrency `c` | `prose` | `counting` |
-|---:|---:|---:|
-| **1** | **240.1** (`8.65 ms`) | — |
-| **8** | **866.9** (`15.00 ms`) | — |
-| **32** | **1,217.9** | **2,314.7** |
+- **Unified vLLM SM80 image**: `ghcr.io/canoziia/vllm-sm80:latest` *(auto-detects topology and NVLink/PCIe via `VLLM_DSV41_OPT_PROFILE=auto`; non-DeepSeek models run untouched upstream vLLM)*
+- **Shared LMCache Server**: `ghcr.io/canoziia/vllm-sm80/lmcache-server:latest`
+- **PD Disaggregation Router**: `ghcr.io/canoziia/vllm-sm80/vllm-router:latest`
 
 ---
 
-## Measured PD Disaggregation Benchmarks (`6x 80G SM80`, 180W, `compose.pd.yml`)
+## Deployment Modes
 
-Measured on the live `compose.pd.yml` stack using pure GHCR `:latest` images (`vllm-sm80:latest`,
-`lmcache-server:latest`, `vllm-router:latest`) at `180W` power cap:
-- **Decode (`GPUs 0–3`, NUMA 0 PIX x16)**: `TP=4`, `tp4_decode`, `mnbt=1024`, `KV=3.0 GB`
-  (`3,068,748` tokens, `~1.2 GiB` free/GPU).
-- **Prefill (`GPUs 6–7`, NUMA 1 PIX x8+x16)**: `TP=2` YOCO Encoder-Only, `tp2_prefill`
-  (`VLLM_DSV41_PREFILL_ROW_SHARD_ATTN=1`, `moe_prefill` `NI=1152`), `mnbt=8192`, `max_num_seqs=16`,
-  `scheduling_policy=priority` + adaptive `long_prefill_token_threshold=4096`, `KV=4.0 GB`
-  (`3,487,248` tokens, `~1.05 GiB` free/GPU).
-- **Router (`:8000`)**: `VLLM_ROUTER_MIN_PREFILL_TOKENS=1024` short-prompt bypass +
-  `VLLM_ROUTER_PREFILL_SJF=1` (1K-token bucketed shortest-job-first prefill priority).
+Choose the Compose file matching your GPU count and workload:
 
-### Prefill Instance Cold Throughput (`TP=2` YOCO, `c=1`, `cached_tokens=0`, 180W)
+| Mode & Compose File | GPUs | KV Capacity | Best For |
+|---|---|---|---|
+| **6× 80G `2P+4D` PD + Host KV Offload** ([`compose.pd.yml`](compose.pd.yml)) | `6× 80G` (`2P` Prefill + `4D` Decode) | **`12.26M – 15.92M`** tokens | **Recommended for production**: massive KV capacity, `c=1..64` concurrency, zero decode jitter during long prefill. |
+| **4× 80G Pure TP4** ([`compose.yml`](compose.yml)) | `4× 80G` (`TP=4, EP=1`) | **`2.01M`** GPU tokens + LMCache L1/L2 | Best 4-GPU single-node setup: lowest latency (`278–719 tok/s` `c=1`) and up to `12.9K tok/s` `1M` prefill. *(Legacy `TEP4` supported via `--enable-expert-parallel`.)* |
+| **6× 80G High-Concurrency `DP3×EP6`** ([`compose.dp3-ep6.yml`](compose.dp3-ep6.yml)) | `6× 80G` (`TP=2 × DP=3 × EP=6`) | `~48M` GPU tokens (`16 GB/GPU`) | High aggregate batch throughput up to `c=192` (`5.0–5.3K tok/s` `prose`, `22.2K tok/s` `64K c=3` prefill). |
+| **8× 80G `2P+6D` PD** ([`compose.pd-2p6d.yml`](compose.pd-2p6d.yml)) | `8× 80G` (`2P` Prefill + `6D` `DP3×EP6`) | `~26.1M` GPU tokens (`6D`) | 8-GPU PD split combining isolated `2P` prefill with `6D` high-concurrency decode. |
+| **6× CMP 170HX `PP6`** ([`compose.pp6.yml`](compose.pp6.yml)) | `6× CMP 170HX` (`PP=6`) | LMCache KV + CPU Engram | Low-VRAM pipeline-parallel deployment (`7,7,7,7,7,5`). |
 
-| Target Length | Isolated `P` (GPUs 6–7, x8+x16 + LMCache) | Isolated `P` (GPUs 4–5, dual x16) | End-to-End via Router `:8000` (Cold Needle) |
+---
+
+## Quickstart
+
+> **Podman Compose note**: `podman-compose` v1.3.0 ignores `ipc: host` in YAML
+> unless `--in-pod=0 --podman-run-args="--ipc=host"` is passed explicitly.
+
+### 1. 6× 80G `2P+4D` PD Disaggregation + Host KV Offload (Recommended)
+
+Multi-container modes (`compose.pd.yml`, `compose.dp3-ep6.yml`,
+`compose.pd-2p6d.yml`) share one pre-packed Engram table in `/mnt/engram-shm`
+(`188.83 GiB`, one-time host prep):
+
+```bash
+# One-time host Engram tmpfs setup
+sudo mkdir -p /mnt/engram-shm
+sudo mount -t tmpfs -o size=195G,mpol=interleave tmpfs /mnt/engram-shm
+python3 models/deepseek-v4.1-flash/scripts/prepare-engram-shm.py \
+  --model-dir /path/to/DeepSeek-V4.1-Flash-1017 \
+  --out-dir /mnt/engram-shm
+
+# Configure & launch 2P+4D (router listens on :8000)
+cd models/deepseek-v4.1-flash
+cp .env.pd.example .env.pd && chmod 600 .env.pd
+# Edit VLLM_API_KEY, MODEL_ROOT, and GPU indices in .env.pd
+podman-compose --in-pod=0 --podman-run-args="--ipc=host" --env-file .env.pd -f compose.pd.yml up -d
+```
+
+### 2. 4× 80G Pure TP4 (Single-Node 4-GPU)
+
+```bash
+cd models/deepseek-v4.1-flash
+cp .env.example .env && chmod 600 .env
+# Edit VLLM_API_KEY, MODEL_ROOT, cache/LMCache paths, and DSV41_GPU_0..3 in .env
+podman-compose --in-pod=0 --podman-run-args="--ipc=host" up -d
+```
+
+### 3. Other Modes (`DP3×EP6`, `2P+6D`, `PP6`)
+
+```bash
+# 6x 80G DP3xEP6 (requires /mnt/engram-shm prep above)
+cp .env.dp3-ep6.example .env.dp3-ep6 && chmod 600 .env.dp3-ep6
+podman-compose --in-pod=0 --podman-run-args="--ipc=host" --env-file .env.dp3-ep6 -f compose.dp3-ep6.yml up -d
+
+# 8x 80G 2P+6D PD (requires /mnt/engram-shm prep above)
+cp .env.pd-2p6d.example .env.pd-2p6d && chmod 600 .env.pd-2p6d
+podman-compose --in-pod=0 --podman-run-args="--ipc=host" --env-file .env.pd-2p6d -f compose.pd-2p6d.yml up -d
+
+# 6x CMP 170HX PP6
+cp .env.pp6.example .env && chmod 600 .env
+podman-compose --in-pod=0 --podman-run-args="--ipc=host" -f compose.pp6.yml up -d
+```
+
+### Local Validation & Build (Optional)
+
+```bash
+# Offline test & syntax gate (no container build)
+VALIDATE_ONLY=1 bash scripts/build-deepseek-v41-image.sh
+
+# Build unified SM80 vLLM image locally from the `vllm` branch + native extensions
+CONTAINER_ENGINE=podman OUTPUT_IMAGE=localhost/vllm-sm80:latest bash scripts/build-deepseek-v41-image.sh
+```
+
+Never commit `.env*` (other than `.example`), API keys, model weights, or host-specific paths/UUIDs.
+
+---
+
+## Benchmarks by Deployment Mode
+
+All numbers measured on SM80 80G PCIe Gen4 GPUs with unmodified official
+weights via `scripts/benchmark-vllm.mjs` (`max_tokens=500`, `cached_tokens=0`
+on cold prefill, `exact_token_ids=true`).
+
+### 1. 6× 80G `2P+4D` PD + Host KV Offload (`compose.pd.yml`, `12.26M–15.92M` KV, 180 W)
+
+- **Cold Prefill (`2P` via Router `:8000`)**: `32K` **`8,799 tok/s`** · `64K` **`8,147 tok/s`** · `128K` **`7,758 tok/s`** *(zero decode jitter during concurrent 90K prefill)*
+- **54K Long-Context Decode (`temp=0.7`)**: `c=1` **`192.3/req`** (`9.36 ms`) · `c=8` **`82.0/req`** (`20.8 ms`) · `c=12` **`66.4/req`** (`24.8 ms`) · `c=16` **`54.9/req`** (`28.0 ms`) · `c=18` **`49.9/req`** (`30.8 ms`)
+- **Live Multi-Agent Load (`Running=16–18 @ ~55K` avg ctx)**: **`982 – 1,043 tok/s`** (`58–62 tok/s/req`, `0` OOM)
+
+| Concurrency `c` | `1` | `8` | `16` | `32` | `48` | `64` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`prose` (`tok/s`)** | **258.9** | **922.3** | **1,291.6** | **1,805.9** | **2,176.6** | **2,425.3** |
+| **`code` (`tok/s`)** | **577.9** | **1,934.9** | **2,280.0** | **2,407.9** | — | — |
+
+### 2. 4× 80G Pure TP4 (`compose.yml`, Pure GPU KV & Optional `~10M` Host KV Offload)
+
+#### 2a. Pure GPU KV (`2.01M` GPU KV, `180 W / 250 W`)
+
+- **Cold Prefill (`c=1`, 180 W / 250 W)**: `64K` **`11.3K / 12.9K`** · `128K` **`11.9K / 12.8K`** · `512K` **`10.3K / 11.6K`** · `1M` **`8.9K / 9.8K tok/s`**
+
+| Concurrency `c` | `prose` (`180 W / 250 W`) | `code` (`180 W / 250 W`) | `counting` (`180 W / 250 W`) |
 |---:|---:|---:|---:|
-| **8K** (`11,383` E2E) | `7,230 tok/s` | — | `7,554.6 tok/s` (`TTFT 1.507 s`, PASS) |
-| **32K** (`45,107` E2E) | **`9,267 tok/s`** | **`9,424 tok/s`** | **`8,799.2 tok/s`** (`TTFT 5.126 s`, PASS) |
-| **64K** (`90,778` E2E) | **`9,197 tok/s`** | **`9,313 tok/s`** | **`8,147.4 tok/s`** (`TTFT 11.142 s`, PASS) |
-| **128K** (`178,657` E2E) | **`8,810 tok/s`** | **`8,810 tok/s`** | **`7,758.2 tok/s`** (`TTFT 23.028 s`, PASS) |
+| **1** | **250.2 / 278.3** | **577.5 / 621.9** | **670.7 / 718.5** |
+| **8** | **1,037.4 / 1,098.7** | **1,884.8 / 2,141.1** | **2,540.5 / 2,767.0** |
+| **16** | **1,319.3 / 1,460.6** | **2,604.4 / 2,858.0** | **3,202.8 / 3,572.1** |
+| **32** | **1,740.8 / 1,979.7** | **3,317.9 / 3,624.4** | **3,918.5 / 4,310.0** |
 
-### Decode Throughput via Router `:8000` (`scripts/benchmark-vllm.mjs`, `max_tokens=500`, 180W)
+#### 2b. Unified 4× 80G TP4 + Mode A Host KV Offload (`~10M` Active KV, `180 W`)
 
-| Concurrency `c` | `prose` | `code` | `counting` |
-|---:|---:|---:|---:|
-| **1** | **250.9** (`7.83 ms`, acc 1.96) | **580.6** (`9.51 ms`, acc 5.46) | **664.6** (`8.94 ms`, acc 5.88) |
-| **8** | **1,034.0** (`16.72 ms`, acc 2.15) | — | — |
-| **16** | **1,293.9** (`24.19 ms`, acc 1.95) | **2,630.4** (`32.97 ms`, acc 5.42) | **3,210.1** (`29.89 ms`, acc 5.88) |
+- **Cold Prefill (180 W)**: `64K c=1` **`9,350 tok/s`** · `64K c=16` **`9,603 tok/s`** · `128K c=1` **`9,261 tok/s`** · `1M c=1` **`7,020 tok/s`** (Needle PASS, `0` OOM)
 
-### PD Anti-Jitter & Concurrent SJF Stress (`:8000`, 180W)
+| Concurrency `c` | `1` | `8` | `16` | `32` | `48` | `64` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`prose` (`tok/s`)** | **253.8** | **943.6** | **1,355.3** | **1,823.1** | **2,142.3** | **2,438.7** |
+| **`code` (`tok/s`)** | **554.6** | **1,993.1** | **2,833.2** | **3,524.3** | **3,706.5** | **4,011.2** |
+| **`counting` (`tok/s`)** | **635.7** | **2,485.4** | **3,117.5** | **4,108.8** | **4,391.6** | **4,627.8** |
 
-- **Zero-Jitter Isolation (`c=16` streaming Decode + simultaneous `90,155`-token cold Prefill)**:
-  - Concurrent `90,155`-token Prefill: `TTFT = 10.610 s` (**`8,497.3 tok/s`**), `cached=0`, Needle PASS.
-  - Decode `c=16` during 90K Prefill: **`723.6 tok/s`** aggregate, `ITL P50 = 29.4 ms` / `P95 = 32.8 ms`
-    (zero degradation vs `659.6 tok/s` / `30.9 ms` Decode-only baseline).
-- **6-Way Staggered Mixed-Length SJF Prefill (`179K + 88.5K` at `t=0`, `22.8K / 5.8K / 2.8K / 748` at `t=+0.40..0.55 s`)**:
-  - Strict shortest-job-first completion order: `748` (`+4.09 s`) → `2,831` (`+4.29 s`) → `5,775` (`+5.91 s`) → `22,754` (`+10.94 s`) → `88,482` (`+31.14 s`) → `179,025` (`+35.54 s`).
-  - Total **`299,615` cold tokens** processed in `35.54 s` (**`8,430 tok/s`** aggregate), `6/6` Needles PASS, `0` OOM, `0` leaked LMCache locks.
+### 3. 6× 80G `DP3×EP6` (`compose.dp3-ep6.yml`, 180 W)
+
+- **Cold Prefill**: `64K c=1` **`9,596 tok/s`** · `64K c=3` **`22,217 tok/s`** · `128K c=1` **`9,399 tok/s`**
+
+| Total Concurrency `c` | `1` | `16` | `32` | `64` | `96` | `192` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`prose` (`tok/s`)** | **206.0** | **1,562.0** | **2,236.6** | **3,217.9** | **4,083.5** | **5,328.0** |
+| **`code` (`tok/s`)** | **433.6** | **3,305.5** | **4,423.5** | **6,212.3** | **7,145.8** | **7,406.9** |
+| **`counting` (`tok/s`)** | **495.9** | **3,889.7** | **5,308.4** | **7,010.0** | **8,297.7** | **7,999.1** |
+
+---
+
+## Supported Serving & API Features
+
+- **5× KV Capacity Expansion (Sparse Host KV Offload)**: enabled by default on `compose.pd.yml` (`VLLM_DSV41_HOST_KV_OFFLOAD=1`), expanding 4-GPU active KV capacity from `3.07M` to **`12.26M – 15.92M` tokens** (`~11 GiB` shared Host RAM, zero PCIe transfer for 81% of PD KV); optional Mode B (`VLLM_DSV41_HOST_KV_MODE=b`) scales idle multi-turn session cache to `20M–30M+` tokens. Can also be enabled on 4× 80G Pure TP4 (`2.01M → 8.3M–10.7M`).
+- **Multimodal Vision**: full image understanding with automatic CPU Vision offload (`0 B` permanent VRAM) on `< 6` GPUs and HBM residency on `>= 6` GPUs.
+- **Checkpoint `1017` Encoding**: reasoning effort `low`/`high`/`max` (`50`/`75`/`100`), tool namespaces (`ns::name`), and preserved reasoning across tool turns.
+- **Top-Level Thinking Switch**: `"thinking": {"type": "enabled" | "disabled"}`.
+- **Adaptive & Manual Speculative Width**: automatic per-request speculative depth by default; override per request with `"vllm_xargs": {"spec_k": 0..5}`.
+
+---
+
+## For Researchers & Developers
+
+Detailed technical documentation of our benchmarks, SM80 kernels, KV expansion,
+and adaptive speculative decoding algorithm lives in `docs/`:
+
+- **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Full per-mode, per-`K` (`k=0..5`) hardware step curves, long-context `54K`/`64K` sweeps, PD anti-jitter & SJF stress tests, and MoE phase-locking analysis.
+- **[`docs/HOST-KV-OFFLOAD.md`](docs/HOST-KV-OFFLOAD.md)** — Sparse Host KV Offload (`5×` KV capacity expansion): 4-source-layer NVFP4 offload (`720 B/tok`) to `1×` shared pinned `/dev/shm`, zero-edit GPU slab (`Resident Active Tail` + 2-Tier Hot-Buffer `4096/1024`), zero-PCIe Host-SHM LMCache (`0013`) + MXFP4 Indexer K `128↔1024` repack, and Mode B (`20M–30M+`).
+- **[`docs/KERNELS-AND-RUNTIME.md`](docs/KERNELS-AND-RUNTIME.md)** — All 7 SM80 native CUDA/C++ extensions, PCIe/NVLink collectives, CUDA Graph / share-padded Metadata Graphs, optimisation profiles, and EPYC BIOS/PCIe tuning.
+- **[`docs/ADAPTIVE-SPECULATIVE-DECODING.md`](docs/ADAPTIVE-SPECULATIVE-DECODING.md)** — Mathematical formulation of `Policy`, two-level `OnlineCostModel` (NNLS physical MoE surface + empirical-Bayes shrinkage), `CapturedGraphIndex` in-graph clamping, `K=0` dynamic bypass, and batch-level capping.
