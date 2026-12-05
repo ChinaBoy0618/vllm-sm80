@@ -1345,8 +1345,7 @@ __global__ void __launch_bounds__(W * 32) ksplit_nobarrier_gemm(const Params p) 
   const int g = lane >> 2, c4 = lane & 3;
   const int wt_idx = warp / WPT;
   const int wk_idx = warp % WPT;
-  const int m_off = (S == 1) ? ((int)blockIdx.x * TOK) : 0;
-  const int cs = (S == 1) ? 0 : (int)blockIdx.x;
+  const int cs = blockIdx.x;
   const int tile = blockIdx.y * T_PER_CTA + wt_idx;
 
   const int N = p.N, M = p.M;
@@ -1375,7 +1374,7 @@ __global__ void __launch_bounds__(W * 32) ksplit_nobarrier_gemm(const Params p) 
   const __nv_bfloat16* l_px[TB];
 #pragma unroll
   for (int b = 0; b < TB; b++) {
-    const int row = m_off + b * 8 + g;
+    const int row = b * 8 + g;
     xb_n[b] = row < M ? 16 : 0;
     l_px[b] = p.x + (int64_t)(row < M ? row : 0) * p.lda + u0 * GPU * 32 + c4 * 8;
   }
@@ -1492,8 +1491,7 @@ __global__ void __launch_bounds__(W * 32) ksplit_nobarrier_gemm(const Params p) 
   }
 
   if constexpr (S == 1) {
-    const int m_lim = (M - m_off) < TOK ? (M - m_off) : TOK;
-    for (int row = wk_idx; row < m_lim; row += WPT) {
+    for (int row = wk_idx; row < M; row += WPT) {
       float2 sum = *reinterpret_cast<const float2*>(tile_base + row * 68 + 2 * lane);
 #pragma unroll
       for (int w = 1; w < WPT; w++) {
@@ -1501,7 +1499,7 @@ __global__ void __launch_bounds__(W * 32) ksplit_nobarrier_gemm(const Params p) 
         sum.x += v.x;
         sum.y += v.y;
       }
-      *reinterpret_cast<__nv_bfloat162*>(out_t + (int64_t)(m_off + row) * ldo_t + 2 * lane) =
+      *reinterpret_cast<__nv_bfloat162*>(out_t + (int64_t)row * ldo_t + 2 * lane) =
           __floats2bfloat162_rn(sum.x, sum.y);
     }
   } else {
@@ -1566,8 +1564,7 @@ static void launch_ksplit_nobarrier(const Params& p, cudaStream_t stream) {
   constexpr int SM1 = W * ST * SW * 16;
   constexpr int SM2 = W * TOK * 68 * 4;
   constexpr int SMEM = SM1 > SM2 ? SM1 : SM2;
-  const int nch = (S == 1) ? ((p.M + TOK - 1) / TOK) : 1;
-  TORCH_CHECK(p.M >= 1 && (S == 1 || p.M <= TOK), "ksplit_nobarrier: M out of range");
+  TORCH_CHECK(p.M >= 1 && p.M <= TOK, "ksplit_nobarrier: M out of range");
   TORCH_CHECK(p.N % (64 * TP) == 0 && p.K % (32 * GPU) == 0, "ksplit_nobarrier: shape alignment");
   if constexpr (S > 1) {
     TORCH_CHECK(p.part_n >= (int64_t)(p.N / 64) * (S - 1) * TOK * 64, "ksplit_nobarrier: part too small");
@@ -1579,7 +1576,7 @@ static void launch_ksplit_nobarrier(const Params& p, cudaStream_t stream) {
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kern, W * 32, SMEM);
     return n;
   }();
-  dim3 grid((S == 1) ? nch : S, (p.N / 64) / TP);
+  dim3 grid(S, (p.N / 64) / TP);
   if constexpr (S > 1) {
     const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     TORCH_CHECK(occ > 0 && (int64_t)grid.x * grid.y <= (int64_t)occ * sms,

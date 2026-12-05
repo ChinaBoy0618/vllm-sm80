@@ -98,22 +98,19 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
       HF_HUB_OFFLINE: "1"
       VLLM_WORKER_MULTIPROC_METHOD: "spawn"
-      VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: "32"
+      VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: "64"
       PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:False"
       NCCL_IB_DISABLE: "1"
-      VLLM_DSV4_MXFP4_DECODE_MAX_TOKENS: "${DSV41_DECODE_MXFP4_MAX_TOKENS:-576}"
-      VLLM_DSV41_AMPERE_AR_MAX_ROWS: "${DSV41_DECODE_AR_MAX_ROWS:-576}"
+      VLLM_DSV4_MXFP4_DECODE_MAX_TOKENS: "${DSV41_DECODE_MXFP4_MAX_TOKENS:-64}"
+      VLLM_DSV41_AMPERE_AR_MAX_ROWS: "${DSV41_DECODE_AR_MAX_ROWS:-64}"
       VLLM_DSV41_OPT_PROFILE: "${DSV41_DECODE_OPT_PROFILE:-tp4_decode}"
       VLLM_DSV41_ALLOW_K0: "${DSV41_DECODE_ALLOW_K0:-1}"
       VLLM_DSV41_ONLINE_COST_MODEL: "${DSV41_DECODE_ONLINE_COST_MODEL:-1}"
-      VLLM_DSV41_DECODE_REQ_SIZES: "${DSV41_DECODE_REQ_SIZES:-1,2,4,8,16}"
-      VLLM_DSV41_DSPARK_REQ_SIZES: "${DSV41_DSPARK_REQ_SIZES:-1,2,4,8,16,32,48,64,96}"
-      VLLM_DSV41_SUBWIDTH_GRAPHS: "${DSV41_SUBWIDTH_GRAPHS:-1,2,4,8,16:2-5;32:1-3;48:1-2;64,96:1}"
+      VLLM_DSV41_DECODE_REQ_SIZES: "${DSV41_DECODE_REQ_SIZES:-1,2,4,6,8,10}"
+      VLLM_DSV41_DSPARK_REQ_SIZES: "${DSV41_DSPARK_REQ_SIZES:-1,2,4,6,8,10,12,16,20,24,28,32}"
+      VLLM_DSV41_SUBWIDTH_GRAPHS: "${DSV41_SUBWIDTH_GRAPHS:-1,2:3-5;4,6,8,10,12:2-5;16:2-4;20:2-3;24,28:2;32:1-2;48,64:1}"
       VLLM_DSV41_HOST_KV_OFFLOAD: "${DSV41_HOST_KV_OFFLOAD:-1}"
       VLLM_DSV41_HOST_KV_MODE: "${DSV41_HOST_KV_MODE:-a}"
-      VLLM_DSV41_HOT_HI_SLOTS: "${DSV41_HOT_HI_SLOTS:-3072}"
-      VLLM_DSV41_HOT_SLOTS_CR1: "${DSV41_HOT_SLOTS_CR1:-3072}"
-      VLLM_DSV41_HOT_SLOTS_CR2: "${DSV41_HOT_SLOTS_CR2:-3072}"
       VLLM_DSV41_ENGRAM_SHM_DIR: "/engram-shm"
       VLLM_DSV41_ENGRAM_SHM_REGISTER: "1"
       PYTHONUNBUFFERED: "1"
@@ -137,13 +134,13 @@ services:
       - --decode-context-parallel-size=1
       - --pipeline-parallel-size=1
       - --max-model-len=${VLLM_MAX_MODEL_LEN:-1048576}
-      - --max-num-seqs=${DSV41_DECODE_MAX_NUM_SEQS:-96}
+      - --max-num-seqs=${DSV41_DECODE_MAX_NUM_SEQS:-64}
       - --max-num-batched-tokens=${DSV41_DECODE_MAX_BATCHED_TOKENS:-1024}
       - --kv-cache-dtype=auto
       - --kv-cache-memory=${DSV41_DECODE_KV_CACHE_MEMORY:-3100000000}
       - --prefix-cache-retention-interval=${LMCACHE_CHUNK_SIZE:-1024}
       - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_port":14579,"kv_connector_extra_config":{"lmcache.mp.host":"127.0.0.1","lmcache.mp.port":${LMCACHE_PORT:-5556}}}'
-      - '--compilation-config={"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_decoder_replay":false,"max_decode_cudagraph_capture_tokens":96,"prefill_cudagraph_capture_token_sizes":[128,192,288,384,576]}'
+      - '--compilation-config={"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_decoder_replay":false,"max_cudagraph_capture_size":64,"max_decode_cudagraph_capture_tokens":64}'
       - --enable-prefix-caching
       - --enable-prompt-tokens-details
       - '--engram-config={"cpu_offload":true}'
