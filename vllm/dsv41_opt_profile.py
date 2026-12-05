@@ -204,13 +204,10 @@ PROFILES["tp4_fused"] = {
     "VLLM_DSV41_DEFER_FINALIZE_MIN_TOKENS": "1",
     "VLLM_DSV41_FUSED_W2_AR": "0",
     "VLLM_DSPARK_DRAFT_HEAD_FP8": "1",
-    "VLLM_DSV41_AMPERE_AR_MAX_ROWS": "576",
-    "VLLM_DSV4_MXFP4_DECODE_MAX_TOKENS": "576",
 }
 
 # PD Decode-only 4x SM80 TP4 profile: inherits full decode/DSpark fusions from
-# tp4_fused while disabling unused prefill-only DMA/overlap slabs and trimming
-# indexer logits scratch to free GPU memory for larger KV cache (e.g. 3.0 GB).
+# tp4_fused while disabling unused prefill-only DMA/overlap slabs.
 PROFILES["tp4_decode"] = {
     **PROFILES["tp4_fused"],
     "VLLM_DSV41_PREFILL_DMA_RING": "0",
@@ -218,7 +215,7 @@ PROFILES["tp4_decode"] = {
     "VLLM_DSV41_PREFILL_AR_OVERLAP": "0",
     "VLLM_DSV41_PREFILL_MXFP8_CUBLAS": "0",
     "VLLM_DSV41_PREFILL_2MB_MOE": "0",
-    "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "32",
+    "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "64",
 }
 
 # General TP-safe SM80 optimisations for non-TEP4 TP>1 splits (e.g. TP2/TP8).

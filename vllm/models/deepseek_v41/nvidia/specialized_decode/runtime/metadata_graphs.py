@@ -105,9 +105,28 @@ class AttnMetadataCudaGraphs:
         self._graphs: dict[GraphKey, tuple[torch.cuda.CUDAGraph, dict[str, Any]]] = {}
         self._side_streams: list[torch.cuda.Stream] = []
         self._recordable: bool | None = None
+        spec_cfg = vllm_config.speculative_config
+        use_adaptive = bool(
+            spec_cfg is not None
+            and getattr(spec_cfg, "enable_adaptive_verification", False)
+        )
+        pcp_size = int(
+            getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
+            or 1
+        )
+        # When PCP=1 and adaptive verification is enabled, every recordable SM80
+        # metadata builder reads unpadded token counts on device (`query_start_loc[-1]`)
+        # and fixes `decode_is_uniform=False`, so all `n <= padded` for a given
+        # `(padded, w)` share one `(padded, padded, padded*w, padded*w)` graph.
+        self._share_padded = (
+            os.environ.get("VLLM_DSV41_METADATA_SHARE_PADDED", "1") == "1"
+            and pcp_size == 1
+            and use_adaptive
+        )
 
-    @staticmethod
-    def key(input_batch: InputBatch, cudagraph_mode: CUDAGraphMode) -> GraphKey | None:
+    def key(
+        self, input_batch: InputBatch, cudagraph_mode: CUDAGraphMode
+    ) -> GraphKey | None:
         """The graph key of a step whose metadata build can be recorded, or None.
 
         Only FULL steps of uniform decodes qualify; their key fixes every host
@@ -124,6 +143,13 @@ class AttnMetadataCudaGraphs:
         query_lens = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
         if not (query_lens == query_lens[0]).all():
             return None
+        if self._share_padded:
+            return (
+                input_batch.num_reqs_after_padding,
+                input_batch.num_reqs_after_padding,
+                input_batch.num_tokens_after_padding,
+                input_batch.num_tokens_after_padding,
+            )
         return (
             input_batch.num_reqs,
             input_batch.num_reqs_after_padding,
@@ -156,10 +182,13 @@ class AttnMetadataCudaGraphs:
         keys: list[GraphKey] = []
         num_reqs = 1
         for padded in graph_reqs:
-            keys += [
-                (n, padded, n * query_len, padded * query_len)
-                for n in range(num_reqs, padded + 1)
-            ]
+            if self._share_padded:
+                keys.append((padded, padded, padded * query_len, padded * query_len))
+            else:
+                keys += [
+                    (n, padded, n * query_len, padded * query_len)
+                    for n in range(num_reqs, padded + 1)
+                ]
             num_reqs = padded + 1
         if os.environ.get("VLLM_DSV41_VERIFICATION", "0") == "1":
             raw_spec = os.environ.get(
@@ -190,7 +219,8 @@ class AttnMetadataCudaGraphs:
                                     by_width.setdefault(w, set()).add(r)
             seen = set(keys)
             expand_ranges = (
-                os.environ.get("VLLM_DSV41_METADATA_SUBWIDTH_RANGES", "0") == "1"
+                not self._share_padded
+                and os.environ.get("VLLM_DSV41_METADATA_SUBWIDTH_RANGES", "0") == "1"
             )
             for w, r_set in sorted(by_width.items()):
                 n_lo = 1

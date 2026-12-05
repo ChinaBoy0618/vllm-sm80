@@ -25,8 +25,9 @@ def _token_request_mapping_kernel(
     query_start_loc, output, num_reqs, num_mapped, num_tokens
 ):
     token = tl.program_id(0) * 256 + tl.arange(0, 256)
+    mapped = tl.where(num_mapped < 0, tl.load(query_start_loc + num_reqs), num_mapped)
     req = _token_request(query_start_loc, token, num_reqs)
-    tl.store(output + token, tl.where(token < num_mapped, req, 0), token < num_tokens)
+    tl.store(output + token, tl.where(token < mapped, req, 0), token < num_tokens)
 
 
 def compute_token_to_req_indices(
@@ -39,6 +40,9 @@ def compute_token_to_req_indices(
 
     Reads only the device `query_start_loc`, so it is safe to record in a
     CUDA graph. Tokens at or past `num_mapped_tokens` are mapped to 0.
+    Passing `num_mapped_tokens < 0` reads `query_start_loc[-1]` on device so
+    padded FULL CUDA-graph metadata captures are independent of unpadded
+    request/token counts.
     """
     _token_request_mapping_kernel[((num_tokens + 255) // 256,)](
         query_start_loc,

@@ -150,9 +150,9 @@ def _tp4_w13_cfg(M: int, dq: int, fused_act: bool) -> tuple[int, int]:
         # dynks3 (c11): GPU-side nblk-aware KS=5 (<28) / KS=4 (28..44) / KS=2 (>=45)
         # with zero-atomic static warp scheduling; beats c10 across M=2..48 on 126 SMs.
         return (11, 5) if fused_act else (0, 4)
-    if M <= 191:
-        # c1 (KS=2, CR=4, TW=1, occ=5): beats c10 across M=49..127 and beats c13
-        # by -6.5 ms/step on diverse M=128..191 while tying on correlated batches.
+    if M <= 127:
+        # c1 (KS=2, CR=4, TW=1, occ=5): beats c10 across M=49..127 (nblk=60..295)
+        # by halving partial traffic & sync atomics in the nblk=60..129 regime.
         return (1, 2) if fused_act else (2, 4)
     # Pure PAIRED_GU KS=1 (c13) for M >= 128 (c=32 code/count/k>=3): eliminates
     # 840 MB/step FP32 partial traffic (-1.99ms @ c=32 code, -0.70ms @ c=32 count!).
@@ -783,10 +783,6 @@ def hybrid_marlin_enabled() -> bool:
     return os.environ.get("VLLM_DSV4_MXFP4_HYBRID_MARLIN", "0") == "1"
 
 
-def tp4_hybrid_enabled() -> bool:
-    return os.environ.get("VLLM_DSV4_MXFP4_TP4_HYBRID", "1") == "1"
-
-
 def will_use_hybrid(
     hidden_states,
     w1,
@@ -797,34 +793,19 @@ def will_use_hybrid(
     workspace=None,
 ) -> bool:
     """Fast pre-check so marlin_moe.py can skip redundant moe_align_block_size."""
-    if not enabled():
+    if not (enabled() and hybrid_marlin_enabled()):
+        return False
+    if expert_map is None:
         return False
     M, K = hidden_states.shape
-    ni = w2.size(1) * 16
-    from vllm.scalar_type import scalar_types
-
-    if quant_type != scalar_types.float4_e2m1f or K != _K or M > _max_tokens():
-        return False
-    if (
-        expert_map is None
-        and ni == 576
-        and w1.size(0) == 384
-        and topk_ids.size(1) == 6
-        and tp4_hybrid_enabled()
-        and _fused_act()
-        and _dq() in (0, 3)
-    ):
-        min_m_tp4 = int(os.environ.get("VLLM_DSV4_MXFP4_TP4_HYBRID_MIN_TOKENS", "192"))
-        if M >= min_m_tp4:
-            ops2 = _ops2()
-            return ops2 is not None and hasattr(ops2, "silu_mul_indexed")
-        return False
-    if not hybrid_marlin_enabled() or expert_map is None:
-        return False
-    if ni != 2304 or w1.size(0) > 128:
+    if K != _K or w2.size(1) * 16 != 2304 or w1.size(0) > 128:
         return False
     min_m = int(os.environ.get("VLLM_DSV4_MXFP4_HYBRID_MIN_TOKENS", "192"))
-    if M < min_m or M * topk_ids.size(1) > 4096:
+    if M < min_m or M > _max_tokens() or M * topk_ids.size(1) > 4096:
+        return False
+    from vllm.scalar_type import scalar_types
+
+    if quant_type != scalar_types.float4_e2m1f:
         return False
     ops2 = _ops2()
     return ops2 is not None and hasattr(ops2, "align_hybrid_ep")
@@ -1144,154 +1125,6 @@ def _try_run_v2(
     #         fused SwiGLU, zero aux_stream starvation)
     #       * hot experts (cnt > thresh) -> Marlin BS=64 + silu_mul_indexed
     #         (38ms/step faster than dec2 on hot code/counting/SAME routing!)
-    # Pure-TP4 (NI=576, E=384, expert_map=None) 2-bucket hybrid dec2 BM=8 + Marlin BS=32/48
-    # for M=192..576: cold experts (r<=16) stay on dec2 BM=8 while hot experts (r>16)
-    # run Marlin BS=32/48, saving -11..-25 ms/step on code/counting AND avoiding SPLIT's
-    # 2x slowdown on diverse prose routing. Zero extra buffer: Marlin W13 + silu_mul_indexed
-    # runs before dec2 W2 + Marlin W2 reuse intermediate_cache13.
-    if (
-        tp4_hybrid_enabled()
-        and ni == 576
-        and expert_map is None
-        and w1.size(0) == 384
-        and topk == 6
-        and limit is not None
-        and dq in (0, 3)
-        and M >= int(os.environ.get("VLLM_DSV4_MXFP4_TP4_HYBRID_MIN_TOKENS", "192"))
-        and hasattr(ops2, "silu_mul_indexed")
-    ):
-        from vllm import _custom_ops as vllm_ops
-        from vllm.model_executor.layers.fused_moe.moe_split_align import (
-            hybrid_align_tp4,
-        )
-        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-            get_marlin_workspace,
-        )
-        from vllm.scalar_type import scalar_types
-
-        if workspace is None:
-            workspace = get_marlin_workspace(dev)
-        thresh_env = os.environ.get("VLLM_DSV4_MXFP4_TP4_HYBRID_THRESH", "").strip()
-        thresh = int(thresh_env) if thresh_env else (8 if M <= 288 else 16)
-        b_lg = 32 if (M <= 224 or (320 < M <= 416)) else 48
-        s_sm, e_sm, ntpp_sm, s_lg, e_lg, ntpp_lg = hybrid_align_tp4(
-            topk_ids, 384, thresh=thresh, b_sm=8, b_lg=b_lg
-        )
-        h = intermediate_cache2.reshape(-1)[: slots * ni].view(slots, ni)
-        out13 = intermediate_cache13.reshape(-1)[: slots * 2 * ni].view(slots, 2 * ni)
-        tw = topk_weights.view(-1)
-        tw_w2 = (
-            tw
-            if mul_topk_weights_in_gemm2
-            else torch.empty(0, dtype=torch.float32, device=dev)
-        )
-        w1s = w1_scale.view(torch.uint8)
-        w2s = w2_scale.view(torch.uint8)
-        # c11 (dynks3: KS=5/4/2 by cold nblk) matches c13 to <=3e-5 while cutting
-        # sparse cold-bucket W13 by 3.1-3.8x (-4.3..-9.7 ms/step at M=192..576).
-        part = torch.empty(5 * slots * 2 * ni, dtype=torch.float32, device=dev)
-        dummy = torch.empty(0, dtype=torch.bfloat16, device=dev)
-        # Step 1: Hot experts W13 (Marlin -> out13) + indexed SwiGLU -> h
-        vllm_ops.moe_wna16_marlin_gemm(
-            hidden_states,
-            out13,
-            w1,
-            None,
-            w1_scale,
-            None,
-            None,
-            workspace,
-            s_lg,
-            e_lg,
-            ntpp_lg,
-            topk_weights,
-            b_lg,
-            topk,
-            False,
-            scalar_types.float4_e2m1f,
-            M,
-            2 * ni,
-            _K,
-            False,
-            True,
-            False,
-        )
-        ops2.silu_mul_indexed(out13, h, s_lg, ntpp_lg, slots, limit)
-        # Step 2: Cold experts W13 + fused SwiGLU (dec2 BM=8 c11 dynks3) -> disjoint slots of h
-        ops2.gemm(
-            hidden_states,
-            w1,
-            w1s,
-            s_sm,
-            e_sm,
-            ntpp_sm,
-            tw,
-            topk,
-            slots,
-            _K,
-            2 * ni,
-            True,
-            11,
-            dq,
-            True,
-            limit,
-            0,
-            ctr,
-            sync,
-            part,
-            h,
-        )
-        # Step 3: out13 is dead; reuse intermediate_cache13 for disjoint W2 outputs
-        out = intermediate_cache13.reshape(-1)[: slots * _K].view(slots, _K)
-        ops2.gemm(
-            h,
-            w2,
-            w2s,
-            s_sm,
-            e_sm,
-            ntpp_sm,
-            tw_w2,
-            topk,
-            slots,
-            ni,
-            _K,
-            False,
-            12,
-            dq,
-            False,
-            0.0,
-            0,
-            ctr,
-            sync,
-            out,
-            dummy,
-        )
-        vllm_ops.moe_wna16_marlin_gemm(
-            h,
-            out,
-            w2,
-            None,
-            w2_scale,
-            None,
-            None,
-            workspace,
-            s_lg,
-            e_lg,
-            ntpp_lg,
-            topk_weights,
-            b_lg,
-            1,
-            mul_topk_weights_in_gemm2,
-            scalar_types.float4_e2m1f,
-            slots,
-            _K,
-            ni,
-            False,
-            True,
-            False,
-        )
-        return out, False
-
     if (
         hybrid_marlin_enabled()
         and ni == 2304

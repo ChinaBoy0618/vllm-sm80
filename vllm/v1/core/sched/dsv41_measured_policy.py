@@ -217,11 +217,12 @@ class CapturedGraphIndex:
             return cls(enabled=False)
         max_reqs = int(getattr(sched, "max_num_seqs", 32))
         qlen = 1 + int(getattr(spec, "num_speculative_tokens", 0) or 0)
-        max_tokens = int(
-            getattr(comp, "max_decode_cudagraph_capture_tokens", None)
-            or getattr(comp, "max_cudagraph_capture_size", None)
-            or (max_reqs * qlen)
-        )
+        cap_max = int(getattr(comp, "max_cudagraph_capture_size", None) or 0)
+        dec_max = int(getattr(comp, "max_decode_cudagraph_capture_tokens", None) or 0)
+        if cap_max > 0 and dec_max > 0:
+            max_tokens = min(cap_max, dec_max)
+        else:
+            max_tokens = cap_max or dec_max or (max_reqs * qlen)
         by_width: dict[int, set[int]] = {}
         req_sizes = getattr(comp, "decode_cudagraph_capture_request_sizes", None)
         if not req_sizes:

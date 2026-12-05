@@ -522,8 +522,9 @@ class CommonAttentionMetadata:
 
         num_output_tokens = max(num_mapped_tokens, num_tokens)
         assert buffer.shape[0] >= num_output_tokens
+        kernel_mapped = -1 if num_tokens >= num_mapped_tokens else num_mapped_tokens
         self._token_to_req_indices_cache = compute_token_to_req_indices(
-            self.query_start_loc, buffer, num_mapped_tokens, num_output_tokens
+            self.query_start_loc, buffer, kernel_mapped, num_output_tokens
         )
         return self._token_to_req_indices_cache[:num_tokens]
 

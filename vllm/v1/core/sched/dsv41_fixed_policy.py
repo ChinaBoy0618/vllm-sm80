@@ -74,21 +74,34 @@ class FixedHistoryPolicy:
     def trace(self, event):
         pass
 
-    def fail(self, rid, entry, exc):
-        # Fail closed to fixed full5, not an unvalidated width. Manual never
-        # enters this adapter. No retry until next request admission.
+    def _clamp_in_graph(self, k: int, concurrency: int) -> int:
+        if not self.graph_index.enabled:
+            return k
+        allow_k0 = os.environ.get("VLLM_DSV41_ALLOW_K0", "0") == "1"
+        allowed = self.graph_index.allowed_ks(max(1, int(concurrency)), allow_k0)
+        if k in allowed:
+            return k
+        le = [ak for ak in allowed if ak <= k]
+        return le[-1] if le else allowed[0]
+
+    def fail(self, rid, entry, exc, concurrency: int = 1):
+        # Fail closed to the widest captured in-graph width (up to 5), not an
+        # unvalidated or out-of-graph width. Manual never enters this adapter.
         entry.failed = True
-        entry.k = 5
+        entry.k = self._clamp_in_graph(5, concurrency)
         entry.fresh = False
         if not self.warned:
             self.logger.warning(
-                "DSV41 fixed policy failure (%s); full5 retained", type(exc).__name__
+                "DSV41 fixed policy failure (%s); clamped k=%d retained",
+                type(exc).__name__,
+                entry.k,
             )
             self.warned = True
 
     def retained_limits(self, requests):
+        conc = max(1, len(requests))
         result = {
-            r.request_id: self.active[r.request_id].k
+            r.request_id: self._clamp_in_graph(self.active[r.request_id].k, conc)
             for r in requests
             if r.request_id in self.active
             and getattr(r, "verification_draft_limit", None) is None
@@ -98,7 +111,9 @@ class FixedHistoryPolicy:
             and os.environ.get("VLLM_DSV41_COHORT_UNIFORM_K", "0") == "1"
         ):
             sorted_ks = sorted(result.values())
-            cohort_k = sorted_ks[(len(sorted_ks) - 1) // 2]
+            cohort_k = self._clamp_in_graph(
+                sorted_ks[(len(sorted_ks) - 1) // 2], conc
+            )
             for rid in list(result):
                 result[rid] = cohort_k
         return result
@@ -250,7 +265,7 @@ class FixedHistoryPolicy:
                     if not was_trimmed and bool(getattr(entry.plugin, "trimmed", False)):
                         newly_trimmed.append(entry)
                 except Exception as exc:
-                    self.fail(r.request_id, entry, exc)
+                    self.fail(r.request_id, entry, exc, concurrency=concurrency)
             result[r.request_id] = entry.k
         if (
             len(result) >= 2

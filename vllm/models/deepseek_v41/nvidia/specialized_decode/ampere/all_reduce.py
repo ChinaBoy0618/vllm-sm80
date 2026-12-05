@@ -118,10 +118,10 @@ from .mhc import (
 VEC = 8
 FRAGMENT_BYTES = 16
 # The most rows a call takes: decode steps of up to 32 requests with five
-# Default max rows for decode (B32 x 6 = 192); env override allows up to 576
-# for 96-concurrency TP4 (96 reqs x 6 = 576) and 192-concurrency DP3/EP6.
+# Default max rows for decode (B32 x 6 = 192); env override allows up to 384
+# for 192-concurrency DP3/EP6 (64 reqs/DP x 6 = 384).
 MAX_ROWS = 192
-HARD_MAX_ROWS = 576
+HARD_MAX_ROWS = 384
 
 
 def _asm(result, operands, text, constraints, side_effects, loc, ip):
