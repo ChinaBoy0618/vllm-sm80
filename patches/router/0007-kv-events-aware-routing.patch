@@ -14,7 +14,10 @@ both set):
      or 1024), eliminating redundant Prefill hops and LMCache round-trips on
      warm multi-turn conversations.
   2. On Prefill misses, feed `uncached_tokens` (instead of total prompt length)
-     into SJF priority (`0006`) for cache-aware scheduling.
+     into SJF priority (`0006`) for cache-aware scheduling, and pass
+     `vllm_xargs={"kv_cache_report_mode": "full"}` on the Decode hop so any
+     reused prefix blocks missing from the router index (e.g. after a router
+     restart past the ZMQ replay buffer window) self-heal from block 0.
   3. On DP > 1 Decode deployments, pin `X-data-parallel-rank` when cache
      locality strictly differentiates DP ranks (breaking subset ties by lowest
      in-flight count), and omit the header when all ranks tie so vLLM native
@@ -2646,7 +2649,7 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
  
      async with client.post(endpoint, json=req_data, headers=headers) as response:
          response.raise_for_status()
-@@ -1455,16 +1463,50 @@
+@@ -1455,16 +1463,51 @@
  
      st = time.time()
      prefill_stream = None
@@ -2654,6 +2657,7 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
 +    decode_url = str(request.app.state.decode_client._base_url).rstrip("/")
 +    decode_extra_headers: Optional[dict[str, str]] = None
 +    kv_target_dp: Optional[int] = None
++    kv_decision = None
 +    sjf_tokens_hint: Optional[int] = None
 +
      bypass_prefill, est_tokens, min_tokens = _should_bypass_prefill(orig_request_json)
@@ -2697,7 +2701,7 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
          # Prepare prefill request: set max_tokens=1 and remove max_completion_tokens
          # (max_completion_tokens takes precedence over max_tokens in OpenAI API,
          # so we must remove it to ensure prefill generates only 1 token)
-@@ -1475,7 +1517,7 @@
+@@ -1475,7 +1518,7 @@
              # Without this the prefill hop generates the whole answer, the router
              # waits for it, and the decode hop then regenerates it from scratch.
              request_json["max_output_tokens"] = 1
@@ -2706,7 +2710,30 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
          if sjf_prio is not None:
              request_json["priority"] = sjf_prio
  
-@@ -1593,10 +1635,20 @@
+@@ -1583,6 +1626,22 @@
+                 headers={"X-Request-Id": request_id},
+             )
+ 
++    if (
++        kv_router is not None
++        and not bypass_prefill
++        and kv_decision is not None
++        and endpoint.rstrip("/") in ("/v1/chat/completions", "/v1/completions")
++    ):
++        # Self-heal router KV index after router restart or replay-window
++        # rollover: ask Decode to emit reused prefix blocks from block 0 on
++        # misses. Zero overhead on cold prompts (0 reused blocks) and skipped
++        # once the prefix is indexed and bypassing prefill.
++        decode_req = dict(request_json)
++        xargs = dict(decode_req.get("vllm_xargs") or {})
++        xargs.setdefault("kv_cache_report_mode", "full")
++        decode_req["vllm_xargs"] = xargs
++        request_json = decode_req
++
+     merge_state = _UsageMergeState(prefill_usage, request_id)
+ 
+     if not orig_request_json.get("stream", False):
+@@ -1593,10 +1652,20 @@
          body = bytearray()
  
          async def read_decode_body():
@@ -2731,7 +2758,7 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
  
          try:
              await _await_or_disconnect(request, read_decode_body(), request_id, "decode")
-@@ -1716,15 +1768,25 @@
+@@ -1716,15 +1785,25 @@
                  f"Routing request {request_id} with session id None to {request.app.state.decode_client._base_url} at {curr_time}, process time = {curr_time - et:.4f}"
              )
          decode_started = time.time()

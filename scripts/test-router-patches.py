@@ -961,6 +961,7 @@ class KVEventsRoutingTests(unittest.TestCase):
         self.assertIn("get_kv_events_router", src)
         self.assertIn("X-data-parallel-rank", src)
         self.assertIn("extra_headers=decode_extra_headers", src)
+        self.assertIn("kv_cache_report_mode", src)
         with open(importlib.util.find_spec("vllm_router.app").origin) as f:
             app_src = f.read()
         self.assertIn("initialize_kv_events_router", app_src)
