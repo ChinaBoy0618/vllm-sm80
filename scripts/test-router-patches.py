@@ -833,6 +833,50 @@ class KVEventsRoutingTests(unittest.TestCase):
             )
             self.assertIn(ref_id, ids_ground)
 
+            # Tools with reordered keys or extra client fields match vLLM Pydantic canonical order
+            ids_tools_canon = rt.tokenize_request(
+                {
+                    "messages": [{"role": "user", "content": "run ls"}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "description": "run cmd",
+                                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                            },
+                        }
+                    ],
+                },
+                "/v1/chat/completions",
+            )
+            ids_tools_reordered = rt.tokenize_request(
+                {
+                    "messages": [{"role": "user", "content": "run ls"}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "cache_control": {"type": "ephemeral"},
+                            "function": {
+                                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                                "extra_client_field": True,
+                                "description": "run cmd",
+                                "name": "bash",
+                            },
+                        }
+                    ],
+                },
+                "/v1/chat/completions",
+            )
+            self.assertEqual(ids_tools_canon, ids_tools_reordered)
+
+            # Disabled env sentinel values (including unexpanded compose defaults)
+            from vllm_router.services.kv_events.service import _is_disabled_env
+
+            for val in ("", "none", "NONE", "off", "disabled", "false", "0", "${VLLM_ROUTER_TOKENIZER_PATH:-}"):
+                self.assertTrue(_is_disabled_env(val))
+            self.assertFalse(_is_disabled_env("/models/DeepSeek-V4.1-Flash-1017"))
+
             # Multimodal & Responses API fall back cleanly (return None)
             self.assertIsNone(
                 rt.tokenize_request(

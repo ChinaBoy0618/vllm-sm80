@@ -25,7 +25,7 @@ both set):
      `vllm_router_kv_tokenize_seconds`).
 
 Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
-`VLLM_ROUTER_TOKENIZER_PATH` is unset.
+`VLLM_ROUTER_TOKENIZER_PATH` is unset or set to `none`/`off`/`disabled`.
 
 --- a/vllm_router/app.py
 +++ b/vllm_router/app.py
@@ -1203,7 +1203,7 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
 +]
 --- a/vllm_router/services/kv_events/service.py
 +++ b/vllm_router/services/kv_events/service.py
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,370 @@
 +# Copyright 2024-2025 The vLLM Production Stack Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -1222,6 +1222,7 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
 +from __future__ import annotations
 +
 +import asyncio
++import concurrent.futures
 +import contextlib
 +import os
 +import threading
@@ -1344,6 +1345,10 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
 +        }
 +        self._inflight_lock = threading.Lock()
 +        self._inflight: dict[tuple[str, int], int] = {}
++        tok_threads = max(1, _env_int("VLLM_ROUTER_KV_TOKENIZER_THREADS", 4))
++        self._tok_executor = concurrent.futures.ThreadPoolExecutor(
++            max_workers=tok_threads, thread_name_prefix="kv-tok"
++        )
 +
 +    def start(self) -> None:
 +        if self.subscriber is not None:
@@ -1352,6 +1357,7 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
 +    def stop(self) -> None:
 +        if self.subscriber is not None:
 +            self.subscriber.stop()
++        self._tok_executor.shutdown(wait=False)
 +
 +    def _resolve_endpoint(self, decode_url: str) -> Optional[EndpointSpec]:
 +        norm = decode_url.rstrip("/")
@@ -1471,8 +1477,12 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
 +        """Tokenize off the event loop and compute a `KVRouteDecision`."""
 +        t0 = time.perf_counter()
 +        try:
-+            token_ids = await asyncio.to_thread(
-+                self.tokenizer.tokenize_request, request_json, endpoint
++            loop = asyncio.get_running_loop()
++            token_ids = await loop.run_in_executor(
++                self._tok_executor,
++                self.tokenizer.tokenize_request,
++                request_json,
++                endpoint,
 +            )
 +            if token_ids is None:
 +                kv_routing_decisions_total.labels(
@@ -1501,13 +1511,25 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
 +    return _singleton
 +
 +
++def _is_disabled_env(raw: str) -> bool:
++    if not raw:
++        return True
++    if raw.lower() in ("none", "off", "disabled", "false", "0"):
++        return True
++    if raw.startswith("${") and raw.endswith("}"):
++        return True
++    return False
++
++
 +def initialize_kv_events_router() -> Optional[KVEventsRouter]:
 +    """Initialize and start the process-wide `KVEventsRouter` from env vars."""
 +    global _singleton
 +    endpoints_raw = os.environ.get("VLLM_ROUTER_KV_EVENTS_ENDPOINTS", "").strip()
 +    tokenizer_path = os.environ.get("VLLM_ROUTER_TOKENIZER_PATH", "").strip()
-+    if not endpoints_raw or not tokenizer_path:
-+        if endpoints_raw or tokenizer_path:
++    ep_off = _is_disabled_env(endpoints_raw)
++    tok_off = _is_disabled_env(tokenizer_path)
++    if ep_off or tok_off:
++        if ep_off != tok_off:
 +            logger.warning(
 +                "KVEvents routing disabled: both VLLM_ROUTER_KV_EVENTS_ENDPOINTS "
 +                "and VLLM_ROUTER_TOKENIZER_PATH must be set."
@@ -2044,7 +2066,7 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
 +                    pass
 --- a/vllm_router/services/kv_events/tokenizer.py
 +++ b/vllm_router/services/kv_events/tokenizer.py
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,540 @@
 +# Copyright 2024-2025 The vLLM Production Stack Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -2188,11 +2210,22 @@ Completely inert when `VLLM_ROUTER_KV_EVENTS_ENDPOINTS` or
 +    )
 +
 +
++_FUNCTION_DEF_FIELDS = ("name", "description", "parameters", "strict")
++
++
 +def _tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
++    """Mirror vLLM's Pydantic `FunctionDefinition` + `deepseek_v41._tool_schema`.
++
++    Pydantic serializes `FunctionDefinition` fields in declaration order
++    (`name`, `description`, `parameters`, `strict`) and strips extra client
++    keys (such as `cache_control`). Matching this exact key order is required
++    because `deepseek_v41_encoding.to_json` dumps without `sort_keys=True`.
++    """
++    raw_fn = tool["function"]
 +    function = {
-+        k: v
-+        for k, v in tool["function"].items()
-+        if k != "defer_loading" and v is not None
++        k: raw_fn[k]
++        for k in _FUNCTION_DEF_FIELDS
++        if k in raw_fn and raw_fn[k] is not None
 +    }
 +    res: dict[str, Any] = {"type": "function", "function": function}
 +    if tool.get("namespace") is not None:

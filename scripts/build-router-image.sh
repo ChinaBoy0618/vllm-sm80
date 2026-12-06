@@ -63,6 +63,7 @@ USER root
 ENV PIP_INDEX_URL=$ROUTER_PIP_INDEX_URL \\
     SETUPTOOLS_SCM_PRETEND_VERSION=${ROUTER_VERSION#vllm-stack-} \\
     TOKENIZERS_PARALLELISM=false \\
+    MALLOC_ARENA_MAX=2 \\
     PYTHONUNBUFFERED=1
 COPY router.tar.gz /tmp/router.tar.gz
 RUN pip install -q --disable-pip-version-check /tmp/router.tar.gz \\
